@@ -1,0 +1,367 @@
+import type { MindMapDocument, MindNode } from '../types/document';
+
+let fallbackCounter = 0;
+
+export function generateId(prefix = 'n'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  }
+  fallbackCounter += 1;
+  return `${prefix}_${Date.now().toString(36)}_${fallbackCounter.toString(36)}`;
+}
+
+export function createNode(text = '', id?: string): MindNode {
+  return {
+    id: id ?? generateId('n'),
+    text,
+    children: [],
+  };
+}
+
+export function createDocument(title = '未命名导图', folderId: string | null = null): MindMapDocument {
+  const now = Date.now();
+  return {
+    id: generateId('doc'),
+    schemaVersion: 1,
+    title,
+    folderId,
+    pinned: false,
+    layout: 'mind-both',
+    root: {
+      id: generateId('root'),
+      text: title,
+      children: [createNode('核心想法')],
+    },
+    createdAt: now,
+    updatedAt: now,
+    deletedAt: null,
+  };
+}
+
+export function findNode(root: MindNode, id: string): MindNode | null {
+  if (root.id === id) return root;
+  for (const child of root.children) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+export function findNodePath(root: MindNode, id: string): MindNode[] {
+  if (root.id === id) return [root];
+  for (const child of root.children) {
+    const subPath = findNodePath(child, id);
+    if (subPath.length > 0) return [root, ...subPath];
+  }
+  return [];
+}
+
+export function findParent(
+  root: MindNode,
+  id: string
+): { parent: MindNode; index: number } | null {
+  for (let i = 0; i < root.children.length; i++) {
+    const child = root.children[i];
+    if (child.id === id) return { parent: root, index: i };
+    const found = findParent(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+export function isDescendant(root: MindNode, ancestorId: string, candidateId: string): boolean {
+  const ancestor = findNode(root, ancestorId);
+  if (!ancestor) return false;
+  return findNode(ancestor, candidateId) !== null;
+}
+
+export function updateNode(
+  root: MindNode,
+  id: string,
+  updater: (node: MindNode) => MindNode
+): MindNode {
+  if (root.id === id) {
+    return updater(root);
+  }
+  let changed = false;
+  const nextChildren = root.children.map((child) => {
+    const updated = updateNode(child, id, updater);
+    if (updated !== child) changed = true;
+    return updated;
+  });
+  return changed ? { ...root, children: nextChildren } : root;
+}
+
+export function insertSiblingAfter(
+  root: MindNode,
+  targetId: string,
+  text = ''
+): { root: MindNode; newNodeId: string } {
+  const newNode = createNode(text);
+  if (targetId === root.id) {
+    return {
+      root: {
+        ...root,
+        collapsed: false,
+        children: [newNode, ...root.children],
+      },
+      newNodeId: newNode.id,
+    };
+  }
+  const parentInfo = findParent(root, targetId);
+  if (!parentInfo) return { root, newNodeId: targetId };
+
+  const nextRoot = updateNode(root, parentInfo.parent.id, (parent) => {
+    const nextChildren = [...parent.children];
+    nextChildren.splice(parentInfo.index + 1, 0, newNode);
+    return { ...parent, children: nextChildren };
+  });
+  return { root: nextRoot, newNodeId: newNode.id };
+}
+
+export function insertChild(
+  root: MindNode,
+  parentId: string,
+  text = '',
+  index?: number
+): { root: MindNode; newNodeId: string } {
+  const target = findNode(root, parentId);
+  if (!target) return { root, newNodeId: parentId };
+  const newNode = createNode(text);
+  const nextRoot = updateNode(root, parentId, (parent) => {
+    const nextChildren = [...parent.children];
+    const insertAt =
+      typeof index === 'number'
+        ? Math.max(0, Math.min(index, nextChildren.length))
+        : nextChildren.length;
+    nextChildren.splice(insertAt, 0, newNode);
+    return { ...parent, collapsed: false, children: nextChildren };
+  });
+  return { root: nextRoot, newNodeId: newNode.id };
+}
+
+function removeSubtree(root: MindNode, targetId: string): { root: MindNode; removed: MindNode | null } {
+  let removed: MindNode | null = null;
+  const walk = (node: MindNode): MindNode => {
+    const idx = node.children.findIndex((c) => c.id === targetId);
+    if (idx !== -1) {
+      removed = node.children[idx];
+      return {
+        ...node,
+        children: node.children.filter((_, i) => i !== idx),
+      };
+    }
+    let changed = false;
+    const nextChildren = node.children.map((child) => {
+      const next = walk(child);
+      if (next !== child) changed = true;
+      return next;
+    });
+    return changed ? { ...node, children: nextChildren } : node;
+  };
+  const nextRoot = walk(root);
+  return { root: nextRoot, removed };
+}
+
+export function deleteNode(
+  root: MindNode,
+  targetId: string
+): { root: MindNode; nextFocusId: string } {
+  if (targetId === root.id) {
+    return { root, nextFocusId: root.id };
+  }
+  const visible = flattenVisibleNodes(root);
+  const visibleIdx = visible.findIndex((item) => item.node.id === targetId);
+  const parentInfo = findParent(root, targetId);
+  const { root: nextRoot, removed } = removeSubtree(root, targetId);
+  if (!removed) return { root, nextFocusId: targetId };
+
+  let nextFocusId = parentInfo?.parent.id ?? root.id;
+  if (visibleIdx > 0) {
+    const candidate = visible[visibleIdx - 1].node.id;
+    if (findNode(nextRoot, candidate)) {
+      nextFocusId = candidate;
+    }
+  } else if (visibleIdx === 0 && visible.length > 1) {
+    const candidate = visible[1].node.id;
+    if (findNode(nextRoot, candidate)) {
+      nextFocusId = candidate;
+    }
+  }
+  return { root: nextRoot, nextFocusId };
+}
+
+export function indentNode(root: MindNode, targetId: string): MindNode {
+  if (targetId === root.id) return root;
+  const parentInfo = findParent(root, targetId);
+  if (!parentInfo || parentInfo.index === 0) return root;
+  const prevSibling = parentInfo.parent.children[parentInfo.index - 1];
+  const { root: stripped, removed } = removeSubtree(root, targetId);
+  if (!removed) return root;
+  return updateNode(stripped, prevSibling.id, (sibling) => ({
+    ...sibling,
+    collapsed: false,
+    children: [...sibling.children, removed],
+  }));
+}
+
+export function outdentNode(root: MindNode, targetId: string): MindNode {
+  if (targetId === root.id) return root;
+  const parentInfo = findParent(root, targetId);
+  if (!parentInfo || parentInfo.parent.id === root.id) return root;
+  const grandParentInfo = findParent(root, parentInfo.parent.id);
+  if (!grandParentInfo) return root;
+
+  const { root: stripped, removed } = removeSubtree(root, targetId);
+  if (!removed) return root;
+  return updateNode(stripped, grandParentInfo.parent.id, (gp) => {
+    const nextChildren = [...gp.children];
+    nextChildren.splice(grandParentInfo.index + 1, 0, removed);
+    return { ...gp, children: nextChildren };
+  });
+}
+
+export function moveNodeUp(root: MindNode, targetId: string): MindNode {
+  if (targetId === root.id) return root;
+  const parentInfo = findParent(root, targetId);
+  if (!parentInfo || parentInfo.index === 0) return root;
+  return updateNode(root, parentInfo.parent.id, (parent) => {
+    const next = [...parent.children];
+    const i = parentInfo.index;
+    [next[i - 1], next[i]] = [next[i], next[i - 1]];
+    return { ...parent, children: next };
+  });
+}
+
+export function moveNodeDown(root: MindNode, targetId: string): MindNode {
+  if (targetId === root.id) return root;
+  const parentInfo = findParent(root, targetId);
+  if (!parentInfo || parentInfo.index >= parentInfo.parent.children.length - 1) return root;
+  return updateNode(root, parentInfo.parent.id, (parent) => {
+    const next = [...parent.children];
+    const i = parentInfo.index;
+    [next[i], next[i + 1]] = [next[i + 1], next[i]];
+    return { ...parent, children: next };
+  });
+}
+
+export function reparentNode(
+  root: MindNode,
+  sourceId: string,
+  targetParentId: string,
+  insertIndex?: number
+): MindNode {
+  if (sourceId === root.id) return root;
+  if (sourceId === targetParentId) return root;
+  if (isDescendant(root, sourceId, targetParentId)) return root;
+
+  const sourceParentInfo = findParent(root, sourceId);
+  if (!sourceParentInfo) return root;
+  if (!findNode(root, targetParentId)) return root;
+
+  let adjustedIndex = insertIndex;
+  if (
+    sourceParentInfo.parent.id === targetParentId &&
+    typeof adjustedIndex === 'number' &&
+    sourceParentInfo.index < adjustedIndex
+  ) {
+    adjustedIndex -= 1;
+  }
+
+  const { root: stripped, removed } = removeSubtree(root, sourceId);
+  if (!removed) return root;
+
+  return updateNode(stripped, targetParentId, (target) => {
+    const nextChildren = [...target.children];
+    const idx =
+      typeof adjustedIndex === 'number'
+        ? Math.max(0, Math.min(adjustedIndex, nextChildren.length))
+        : nextChildren.length;
+    nextChildren.splice(idx, 0, removed);
+    return { ...target, collapsed: false, children: nextChildren };
+  });
+}
+
+export function toggleCollapse(root: MindNode, id: string): MindNode {
+  return updateNode(root, id, (node) =>
+    node.children.length === 0 ? node : { ...node, collapsed: !node.collapsed }
+  );
+}
+
+export function setAllCollapsed(root: MindNode, collapsed: boolean): MindNode {
+  const walk = (node: MindNode, isRoot: boolean): MindNode => ({
+    ...node,
+    collapsed: isRoot ? false : node.children.length > 0 ? collapsed : false,
+    children: node.children.map((c) => walk(c, false)),
+  });
+  return walk(root, true);
+}
+
+export function countDescendants(node: MindNode): number {
+  let count = 0;
+  for (const child of node.children) {
+    count += 1 + countDescendants(child);
+  }
+  return count;
+}
+
+export function countAllNodes(root: MindNode): number {
+  return 1 + countDescendants(root);
+}
+
+export interface FlattenedOutlineNode {
+  node: MindNode;
+  depth: number;
+  parentId: string | null;
+  hasChildren: boolean;
+}
+
+export function flattenVisibleNodes(
+  root: MindNode,
+  focusRootId?: string | null
+): FlattenedOutlineNode[] {
+  const startNode = focusRootId ? findNode(root, focusRootId) ?? root : root;
+  const result: FlattenedOutlineNode[] = [];
+  const walk = (node: MindNode, depth: number, parentId: string | null) => {
+    result.push({
+      node,
+      depth,
+      parentId,
+      hasChildren: node.children.length > 0,
+    });
+    if (node.collapsed) return;
+    for (const child of node.children) {
+      walk(child, depth + 1, node.id);
+    }
+  };
+  walk(startNode, 0, null);
+  return result;
+}
+
+export function collectAssetHashes(root: MindNode): Set<string> {
+  const hashes = new Set<string>();
+  const walk = (node: MindNode) => {
+    if (node.images) {
+      for (const img of node.images) {
+        if (img.hash) hashes.add(img.hash);
+      }
+    }
+    for (const child of node.children) walk(child);
+  };
+  walk(root);
+  return hashes;
+}
+
+export function searchDocumentMatch(doc: MindMapDocument, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if (doc.title.toLowerCase().includes(q)) return true;
+  const walk = (node: MindNode): boolean => {
+    if (node.text.toLowerCase().includes(q)) return true;
+    if (node.note && node.note.toLowerCase().includes(q)) return true;
+    if (node.tags && node.tags.some((t) => t.toLowerCase().includes(q))) return true;
+    if (node.link?.label && node.link.label.toLowerCase().includes(q)) return true;
+    return node.children.some(walk);
+  };
+  return walk(doc.root);
+}

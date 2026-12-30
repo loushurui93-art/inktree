@@ -1,0 +1,992 @@
+import { create } from 'zustand';
+import type {
+  Folder,
+  MapLayout,
+  MindMapDocument,
+  MindNode,
+  NodeImageRef,
+  ResolvedTheme,
+  SidebarFilterMode,
+  ThemeMode,
+  ViewMode,
+} from '../types/document';
+import type { SyncConfig, SyncConflict, SyncStatus } from '../types/sync';
+import {
+  createDocument,
+  deleteNode,
+  findNode,
+  generateId,
+  indentNode,
+  insertChild,
+  insertSiblingAfter,
+  moveNodeDown,
+  moveNodeUp,
+  outdentNode,
+  reparentNode,
+  setAllCollapsed,
+  toggleCollapse,
+  updateNode,
+} from '../core/treeOps';
+import { processImageFile } from '../core/imageProcessor';
+import {
+  deleteDocumentHard,
+  deleteSyncMeta,
+  getAllDocuments,
+  getAllFolders,
+  getAllSyncMeta,
+  getAsset,
+  getSyncMeta,
+  loadFoldersSyncMeta,
+  loadLastActiveDocId,
+  loadSyncConfig,
+  loadThemeMode,
+  markAssetSyncedRemote,
+  putAsset,
+  putDocument,
+  putFolder,
+  putFoldersBulk,
+  putSyncMeta,
+  saveFoldersSyncMeta,
+  saveLastActiveDocId,
+  saveSyncConfig,
+  saveThemeMode,
+} from '../storage/db';
+import { createSeedData } from '../storage/seedData';
+import {
+  createSyncAdapter,
+  resolveConflictAction,
+  runSyncCycle,
+  type SyncStorePort,
+} from '../sync/syncEngine';
+import { initTauriBridge } from '../tauri/bridge';
+
+export interface ToastItem {
+  id: string;
+  message: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+interface HistoryStack {
+  past: MindNode[];
+  future: MindNode[];
+}
+
+const MAX_HISTORY = 80;
+const DEBOUNCE_SYNC_MS = 3500;
+const POLL_INTERVAL_MS = 45_000;
+
+let syncDebounceTimer: number | null = null;
+let pollTimer: number | null = null;
+let syncInFlight = false;
+let backoffMs = 0;
+
+const dbSyncPort: SyncStorePort = {
+  getAllDocuments,
+  putDocument,
+  deleteDocumentHard,
+  getAllFolders,
+  putFoldersBulk,
+  getAllSyncMeta,
+  putSyncMeta,
+  deleteSyncMeta,
+  getFoldersSyncMeta: loadFoldersSyncMeta,
+  saveFoldersSyncMeta,
+  getAsset,
+  markAssetSyncedRemote,
+};
+
+function resolveTheme(mode: ThemeMode): ResolvedTheme {
+  if (mode === 'light' || mode === 'dark') return mode;
+  if (typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+    return 'dark';
+  }
+  return 'light';
+}
+
+function applyThemeToDom(resolved: ResolvedTheme): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  if (resolved === 'dark') {
+    root.classList.add('dark');
+  } else {
+    root.classList.remove('dark');
+  }
+  const meta = document.getElementById('meta-theme-color');
+  if (meta) {
+    meta.setAttribute('content', resolved === 'dark' ? '#161614' : '#FAF9F6');
+  }
+}
+
+export interface AppState {
+  initialized: boolean;
+  documents: MindMapDocument[];
+  folders: Folder[];
+  activeDocId: string | null;
+  activeView: ViewMode;
+  selectedNodeId: string | null;
+  editingNodeId: string | null;
+  focusedNodeId: string | null;
+  filterMode: SidebarFilterMode;
+  selectedFolderId: string | null;
+  searchQuery: string;
+  themeMode: ThemeMode;
+  resolvedTheme: ResolvedTheme;
+  sidebarOpen: boolean;
+  inspectorOpen: boolean;
+  syncModalOpen: boolean;
+  exportModalOpen: boolean;
+  lightboxAsset: NodeImageRef | null;
+  syncConfig: SyncConfig;
+  syncStatus: SyncStatus;
+  lastSyncTime: number | null;
+  syncError: string | null;
+  conflicts: SyncConflict[];
+  toasts: ToastItem[];
+  assetVersion: number;
+  historyByDoc: Record<string, HistoryStack>;
+
+  // Lifecycle
+  initApp: () => Promise<void>;
+  setThemeMode: (mode: ThemeMode) => void;
+  setActiveView: (view: ViewMode) => void;
+  setSidebarOpen: (open: boolean) => void;
+  setInspectorOpen: (open: boolean) => void;
+  setSyncModalOpen: (open: boolean) => void;
+  setExportModalOpen: (open: boolean) => void;
+  setLightboxAsset: (asset: NodeImageRef | null) => void;
+  setSearchQuery: (q: string) => void;
+  setFilter: (mode: SidebarFilterMode, folderId?: string | null) => void;
+  pushToast: (message: string, tone?: ToastItem['tone']) => void;
+  dismissToast: (id: string) => void;
+
+  // Document & folder ops
+  selectDocument: (id: string) => void;
+  createNewDocument: (title?: string, folderId?: string | null) => Promise<MindMapDocument>;
+  importDocument: (doc: MindMapDocument) => Promise<void>;
+  renameDocument: (id: string, title: string) => Promise<void>;
+  togglePinDocument: (id: string) => Promise<void>;
+  moveDocumentToFolder: (id: string, folderId: string | null) => Promise<void>;
+  trashDocument: (id: string) => Promise<void>;
+  restoreDocument: (id: string) => Promise<void>;
+  purgeDocument: (id: string) => Promise<void>;
+  setDocumentLayout: (layout: MapLayout) => Promise<void>;
+  createFolder: (name: string) => Promise<Folder>;
+  renameFolder: (id: string, name: string) => Promise<void>;
+  deleteFolder: (id: string) => Promise<void>;
+
+  // Node selection & editing
+  setSelectedNodeId: (id: string | null) => void;
+  setEditingNodeId: (id: string | null) => void;
+  setFocusedNodeId: (id: string | null) => void;
+  updateNodeText: (nodeId: string, text: string) => void;
+  patchNode: (nodeId: string, patch: Partial<MindNode>) => void;
+  addSiblingAfter: (targetId: string, text?: string) => string | null;
+  addChildNode: (parentId: string, text?: string) => string | null;
+  removeNode: (targetId: string) => void;
+  indent: (targetId: string) => void;
+  outdent: (targetId: string) => void;
+  moveUp: (targetId: string) => void;
+  moveDown: (targetId: string) => void;
+  reparent: (sourceId: string, targetParentId: string, insertIndex?: number) => void;
+  toggleNodeCollapse: (nodeId: string) => void;
+  setAllNodesCollapsed: (collapsed: boolean) => void;
+  attachImageToNode: (nodeId: string, file: File | Blob) => Promise<void>;
+  removeImageFromNode: (nodeId: string, hash: string) => void;
+  undo: () => void;
+  redo: () => void;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+
+  // Sync
+  saveSyncConfigAndRun: (config: SyncConfig) => Promise<void>;
+  clearSyncConfig: () => Promise<void>;
+  triggerSyncNow: (silent?: boolean) => Promise<void>;
+  resolveConflict: (conflictId: string, choice: 'keep_remote' | 'keep_local' | 'save_as_copy') => Promise<void>;
+  ensureAssetLocal: (ref: NodeImageRef) => Promise<Blob | null>;
+}
+
+function scheduleDebouncedSync(trigger: () => Promise<void>): void {
+  if (syncDebounceTimer !== null) {
+    window.clearTimeout(syncDebounceTimer);
+  }
+  syncDebounceTimer = window.setTimeout(() => {
+    syncDebounceTimer = null;
+    void trigger();
+  }, DEBOUNCE_SYNC_MS);
+}
+
+async function markDocDirtyAndSave(doc: MindMapDocument): Promise<void> {
+  await putDocument(doc);
+  const existing = await getSyncMeta(doc.id);
+  await putSyncMeta({
+    docId: doc.id,
+    lastSyncedRemoteVersion: existing?.lastSyncedRemoteVersion ?? null,
+    lastSyncedAt: existing?.lastSyncedAt ?? null,
+    localDirty: true,
+    localPurged: false,
+  });
+}
+
+async function markFoldersDirty(): Promise<void> {
+  const existing = await loadFoldersSyncMeta();
+  await saveFoldersSyncMeta({ ...existing, localDirty: true });
+}
+
+export const useAppStore = create<AppState>((set, get) => {
+  const applyRootMutation = (
+    mutator: (root: MindNode) => { root: MindNode; selectId?: string | null; editId?: string | null },
+    options?: { recordHistory?: boolean; syncTitleFromRoot?: boolean }
+  ) => {
+    const state = get();
+    const doc = state.documents.find((d) => d.id === state.activeDocId);
+    if (!doc || doc.deletedAt !== null) return;
+
+    const result = mutator(doc.root);
+    if (result.root === doc.root) return;
+
+    const recordHistory = options?.recordHistory !== false;
+    const prevStack = state.historyByDoc[doc.id] ?? { past: [], future: [] };
+    const nextStack: HistoryStack = recordHistory
+      ? {
+          past: [...prevStack.past.slice(-(MAX_HISTORY - 1)), doc.root],
+          future: [],
+        }
+      : prevStack;
+
+    const updatedDoc: MindMapDocument = {
+      ...doc,
+      root: result.root,
+      title: options?.syncTitleFromRoot ? result.root.text || doc.title : doc.title,
+      updatedAt: Date.now(),
+    };
+
+    set((s) => ({
+      documents: s.documents.map((d) => (d.id === doc.id ? updatedDoc : d)),
+      historyByDoc: recordHistory ? { ...s.historyByDoc, [doc.id]: nextStack } : s.historyByDoc,
+      selectedNodeId: result.selectId !== undefined ? result.selectId : s.selectedNodeId,
+      editingNodeId: result.editId !== undefined ? result.editId : s.editingNodeId,
+    }));
+
+    void markDocDirtyAndSave(updatedDoc).then(() => {
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    });
+  };
+
+  return {
+    initialized: false,
+    documents: [],
+    folders: [],
+    activeDocId: null,
+    activeView: 'outline',
+    selectedNodeId: null,
+    editingNodeId: null,
+    focusedNodeId: null,
+    filterMode: 'all',
+    selectedFolderId: null,
+    searchQuery: '',
+    themeMode: 'system',
+    resolvedTheme: 'light',
+    sidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+    inspectorOpen: false,
+    syncModalOpen: false,
+    exportModalOpen: false,
+    lightboxAsset: null,
+    syncConfig: { provider: 'none' },
+    syncStatus: 'unconfigured',
+    lastSyncTime: null,
+    syncError: null,
+    conflicts: [],
+    toasts: [],
+    assetVersion: 0,
+    historyByDoc: {},
+
+    initApp: async () => {
+      if (get().initialized) return;
+
+      await initTauriBridge();
+
+      const [themeMode, syncConfig, lastActiveDocId] = await Promise.all([
+        loadThemeMode(),
+        loadSyncConfig(),
+        loadLastActiveDocId(),
+      ]);
+      const resolved = resolveTheme(themeMode);
+      applyThemeToDom(resolved);
+
+      let [docs, folders] = await Promise.all([getAllDocuments(), getAllFolders()]);
+
+      if (docs.length === 0) {
+        const seed = createSeedData();
+        folders = seed.folders;
+        docs = seed.documents;
+        await putFoldersBulk(folders);
+        for (const d of docs) {
+          await putDocument(d);
+        }
+      }
+
+      const activeDocs = docs.filter((d) => d.deletedAt === null);
+      const initialActive =
+        (lastActiveDocId && activeDocs.find((d) => d.id === lastActiveDocId)?.id) ||
+        activeDocs.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)[0]
+          ?.id ||
+        null;
+
+      const initialDoc = docs.find((d) => d.id === initialActive);
+      const initialStatus: SyncStatus =
+        syncConfig.provider === 'none'
+          ? 'unconfigured'
+          : typeof navigator !== 'undefined' && !navigator.onLine
+            ? 'offline'
+            : 'idle';
+
+      set({
+        initialized: true,
+        documents: docs,
+        folders,
+        activeDocId: initialActive,
+        selectedNodeId: initialDoc?.root.id ?? null,
+        themeMode,
+        resolvedTheme: resolved,
+        syncConfig,
+        syncStatus: initialStatus,
+      });
+
+      // Listen for system theme changes
+      if (typeof window !== 'undefined') {
+        const mq = window.matchMedia('(prefers-color-scheme: dark)');
+        mq.addEventListener('change', () => {
+          if (get().themeMode === 'system') {
+            const next = resolveTheme('system');
+            applyThemeToDom(next);
+            set({ resolvedTheme: next });
+          }
+        });
+
+        window.addEventListener('online', () => {
+          if (get().syncConfig.provider !== 'none') {
+            void get().triggerSyncNow(true);
+          }
+        });
+        window.addEventListener('offline', () => {
+          if (get().syncConfig.provider !== 'none') {
+            set({ syncStatus: 'offline' });
+          }
+        });
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible' && get().syncConfig.provider !== 'none') {
+            void get().triggerSyncNow(true);
+          }
+        });
+
+        // Initial silent background sync if configured
+        if (syncConfig.provider !== 'none' && navigator.onLine) {
+          void get().triggerSyncNow(true);
+        }
+
+        // Polite foreground polling (backs off automatically on rate limit)
+        if (pollTimer !== null) window.clearInterval(pollTimer);
+        pollTimer = window.setInterval(() => {
+          if (document.visibilityState === 'visible' && get().syncConfig.provider !== 'none') {
+            if (backoffMs > 0) {
+              backoffMs = Math.max(0, backoffMs - POLL_INTERVAL_MS);
+              return;
+            }
+            void get().triggerSyncNow(true);
+          }
+        }, POLL_INTERVAL_MS);
+      }
+    },
+
+    setThemeMode: (mode) => {
+      const resolved = resolveTheme(mode);
+      applyThemeToDom(resolved);
+      set({ themeMode: mode, resolvedTheme: resolved });
+      void saveThemeMode(mode);
+    },
+
+    setActiveView: (view) => set({ activeView: view, editingNodeId: null }),
+    setSidebarOpen: (open) => set({ sidebarOpen: open }),
+    setInspectorOpen: (open) => set({ inspectorOpen: open }),
+    setSyncModalOpen: (open) => set({ syncModalOpen: open }),
+    setExportModalOpen: (open) => set({ exportModalOpen: open }),
+    setLightboxAsset: (asset) => set({ lightboxAsset: asset }),
+    setSearchQuery: (q) => set({ searchQuery: q }),
+    setFilter: (mode, folderId = null) => set({ filterMode: mode, selectedFolderId: folderId }),
+
+    pushToast: (message, tone = 'info') => {
+      const id = generateId('toast');
+      set((s) => ({ toasts: [...s.toasts.slice(-2), { id, message, tone }] }));
+      window.setTimeout(() => get().dismissToast(id), 3200);
+    },
+
+    dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+    selectDocument: (id) => {
+      const doc = get().documents.find((d) => d.id === id);
+      if (!doc) return;
+      set({
+        activeDocId: id,
+        selectedNodeId: doc.root.id,
+        editingNodeId: null,
+        focusedNodeId: null,
+        inspectorOpen: false,
+        sidebarOpen: typeof window !== 'undefined' && window.innerWidth >= 1024 ? get().sidebarOpen : false,
+      });
+      void saveLastActiveDocId(id);
+    },
+
+    createNewDocument: async (title = '未命名导图', folderId) => {
+      const targetFolder =
+        folderId !== undefined
+          ? folderId
+          : get().filterMode === 'folder'
+            ? get().selectedFolderId
+            : null;
+      const doc = createDocument(title, targetFolder);
+      await markDocDirtyAndSave(doc);
+      set((s) => ({
+        documents: [doc, ...s.documents],
+        activeDocId: doc.id,
+        selectedNodeId: doc.root.children[0]?.id ?? doc.root.id,
+        editingNodeId: doc.root.children[0]?.id ?? null,
+        focusedNodeId: null,
+        filterMode: s.filterMode === 'trash' ? 'all' : s.filterMode,
+        sidebarOpen: typeof window !== 'undefined' && window.innerWidth >= 1024 ? s.sidebarOpen : false,
+      }));
+      void saveLastActiveDocId(doc.id);
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+      return doc;
+    },
+
+    importDocument: async (doc) => {
+      const cleanDoc: MindMapDocument = {
+        ...doc,
+        id: doc.id || generateId('doc'),
+        updatedAt: Date.now(),
+        deletedAt: null,
+      };
+      await markDocDirtyAndSave(cleanDoc);
+      set((s) => ({
+        documents: [cleanDoc, ...s.documents.filter((d) => d.id !== cleanDoc.id)],
+        activeDocId: cleanDoc.id,
+        selectedNodeId: cleanDoc.root.id,
+        focusedNodeId: null,
+        filterMode: 'all',
+        exportModalOpen: false,
+      }));
+      void saveLastActiveDocId(cleanDoc.id);
+      get().pushToast(`已导入「${cleanDoc.title}」`, 'success');
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    renameDocument: async (id, title) => {
+      const doc = get().documents.find((d) => d.id === id);
+      if (!doc) return;
+      const safeTitle = title.trim() || '未命名导图';
+      if (doc.title === safeTitle && doc.root.text === safeTitle) return;
+      const updated: MindMapDocument = {
+        ...doc,
+        title: safeTitle,
+        root: { ...doc.root, text: safeTitle },
+        updatedAt: Date.now(),
+      };
+      set((s) => ({ documents: s.documents.map((d) => (d.id === id ? updated : d)) }));
+      await markDocDirtyAndSave(updated);
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    togglePinDocument: async (id) => {
+      const doc = get().documents.find((d) => d.id === id);
+      if (!doc) return;
+      const updated: MindMapDocument = { ...doc, pinned: !doc.pinned, updatedAt: Date.now() };
+      set((s) => ({ documents: s.documents.map((d) => (d.id === id ? updated : d)) }));
+      await markDocDirtyAndSave(updated);
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    moveDocumentToFolder: async (id, folderId) => {
+      const doc = get().documents.find((d) => d.id === id);
+      if (!doc) return;
+      const updated: MindMapDocument = { ...doc, folderId, updatedAt: Date.now() };
+      set((s) => ({ documents: s.documents.map((d) => (d.id === id ? updated : d)) }));
+      await markDocDirtyAndSave(updated);
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    trashDocument: async (id) => {
+      const doc = get().documents.find((d) => d.id === id);
+      if (!doc) return;
+      const updated: MindMapDocument = { ...doc, deletedAt: Date.now(), updatedAt: Date.now() };
+      const remaining = get().documents.filter((d) => d.id !== id && d.deletedAt === null);
+      const nextActive = get().activeDocId === id ? remaining[0]?.id ?? null : get().activeDocId;
+      set((s) => ({
+        documents: s.documents.map((d) => (d.id === id ? updated : d)),
+        activeDocId: nextActive,
+        selectedNodeId: nextActive ? get().documents.find((d) => d.id === nextActive)?.root.id ?? null : null,
+        focusedNodeId: null,
+        inspectorOpen: get().activeDocId === id ? false : s.inspectorOpen,
+      }));
+      await markDocDirtyAndSave(updated);
+      get().pushToast('已移入回收站', 'info');
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    restoreDocument: async (id) => {
+      const doc = get().documents.find((d) => d.id === id);
+      if (!doc) return;
+      const updated: MindMapDocument = { ...doc, deletedAt: null, updatedAt: Date.now() };
+      set((s) => ({
+        documents: s.documents.map((d) => (d.id === id ? updated : d)),
+        activeDocId: id,
+        selectedNodeId: updated.root.id,
+        filterMode: 'all',
+      }));
+      await markDocDirtyAndSave(updated);
+      get().pushToast('已恢复导图', 'success');
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    purgeDocument: async (id) => {
+      await deleteDocumentHard(id);
+      const existingMeta = await getSyncMeta(id);
+      if (existingMeta?.lastSyncedRemoteVersion) {
+        await putSyncMeta({
+          docId: id,
+          lastSyncedRemoteVersion: existingMeta.lastSyncedRemoteVersion,
+          lastSyncedAt: existingMeta.lastSyncedAt,
+          localDirty: true,
+          localPurged: true,
+        });
+      } else {
+        await deleteSyncMeta(id);
+      }
+      set((s) => ({
+        documents: s.documents.filter((d) => d.id !== id),
+        activeDocId: s.activeDocId === id ? null : s.activeDocId,
+      }));
+      get().pushToast('已永久删除', 'info');
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    setDocumentLayout: async (layout) => {
+      const doc = get().documents.find((d) => d.id === get().activeDocId);
+      if (!doc || doc.layout === layout) return;
+      const updated: MindMapDocument = { ...doc, layout, updatedAt: Date.now() };
+      set((s) => ({ documents: s.documents.map((d) => (d.id === doc.id ? updated : d)) }));
+      await markDocDirtyAndSave(updated);
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    createFolder: async (name) => {
+      const now = Date.now();
+      const folder: Folder = {
+        id: generateId('fld'),
+        name: name.trim() || '新建文件夹',
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      };
+      await putFolder(folder);
+      await markFoldersDirty();
+      set((s) => ({ folders: [...s.folders, folder] }));
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+      return folder;
+    },
+
+    renameFolder: async (id, name) => {
+      const folder = get().folders.find((f) => f.id === id);
+      if (!folder) return;
+      const updated: Folder = { ...folder, name: name.trim() || folder.name, updatedAt: Date.now() };
+      await putFolder(updated);
+      await markFoldersDirty();
+      set((s) => ({ folders: s.folders.map((f) => (f.id === id ? updated : f)) }));
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    deleteFolder: async (id) => {
+      const folder = get().folders.find((f) => f.id === id);
+      if (!folder) return;
+      const updatedFolder: Folder = { ...folder, deletedAt: Date.now(), updatedAt: Date.now() };
+      await putFolder(updatedFolder);
+      await markFoldersDirty();
+
+      const docsToUpdate = get().documents.filter((d) => d.folderId === id);
+      for (const d of docsToUpdate) {
+        await markDocDirtyAndSave({ ...d, folderId: null, updatedAt: Date.now() });
+      }
+      set((s) => ({
+        folders: s.folders.map((f) => (f.id === id ? updatedFolder : f)),
+        documents: s.documents.map((d) => (d.folderId === id ? { ...d, folderId: null } : d)),
+        filterMode: s.selectedFolderId === id ? 'all' : s.filterMode,
+        selectedFolderId: s.selectedFolderId === id ? null : s.selectedFolderId,
+      }));
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    setSelectedNodeId: (id) => set({ selectedNodeId: id }),
+    setEditingNodeId: (id) => set({ editingNodeId: id }),
+    setFocusedNodeId: (id) => set({ focusedNodeId: id }),
+
+    updateNodeText: (nodeId, text) => {
+      const activeDoc = get().documents.find((d) => d.id === get().activeDocId);
+      const isRoot = activeDoc?.root.id === nodeId;
+      applyRootMutation(
+        (root) => ({
+          root: updateNode(root, nodeId, (node) => (node.text === text ? node : { ...node, text })),
+        }),
+        { recordHistory: false, syncTitleFromRoot: isRoot }
+      );
+    },
+
+    patchNode: (nodeId, patch) => {
+      applyRootMutation((root) => ({
+        root: updateNode(root, nodeId, (node) => ({ ...node, ...patch })),
+      }));
+    },
+
+    addSiblingAfter: (targetId, text = '') => {
+      let createdId: string | null = null;
+      applyRootMutation((root) => {
+        const res = insertSiblingAfter(root, targetId, text);
+        createdId = res.newNodeId;
+        return { root: res.root, selectId: res.newNodeId, editId: res.newNodeId };
+      });
+      return createdId;
+    },
+
+    addChildNode: (parentId, text = '') => {
+      let createdId: string | null = null;
+      applyRootMutation((root) => {
+        const res = insertChild(root, parentId, text);
+        createdId = res.newNodeId;
+        return { root: res.root, selectId: res.newNodeId, editId: res.newNodeId };
+      });
+      return createdId;
+    },
+
+    removeNode: (targetId) => {
+      applyRootMutation((root) => {
+        const res = deleteNode(root, targetId);
+        return { root: res.root, selectId: res.nextFocusId, editId: null };
+      });
+    },
+
+    indent: (targetId) => {
+      applyRootMutation((root) => ({
+        root: indentNode(root, targetId),
+        selectId: targetId,
+      }));
+    },
+
+    outdent: (targetId) => {
+      applyRootMutation((root) => ({
+        root: outdentNode(root, targetId),
+        selectId: targetId,
+      }));
+    },
+
+    moveUp: (targetId) => {
+      applyRootMutation((root) => ({
+        root: moveNodeUp(root, targetId),
+        selectId: targetId,
+      }));
+    },
+
+    moveDown: (targetId) => {
+      applyRootMutation((root) => ({
+        root: moveNodeDown(root, targetId),
+        selectId: targetId,
+      }));
+    },
+
+    reparent: (sourceId, targetParentId, insertIndex) => {
+      applyRootMutation((root) => ({
+        root: reparentNode(root, sourceId, targetParentId, insertIndex),
+        selectId: sourceId,
+      }));
+    },
+
+    toggleNodeCollapse: (nodeId) => {
+      applyRootMutation((root) => ({ root: toggleCollapse(root, nodeId) }), { recordHistory: false });
+    },
+
+    setAllNodesCollapsed: (collapsed) => {
+      applyRootMutation((root) => ({ root: setAllCollapsed(root, collapsed) }), {
+        recordHistory: false,
+      });
+    },
+
+    attachImageToNode: async (nodeId, file) => {
+      try {
+        const processed = await processImageFile(file);
+        await putAsset({
+          hash: processed.hash,
+          mimeType: processed.mimeType,
+          blob: processed.blob,
+          width: processed.width,
+          height: processed.height,
+        });
+        const ref: NodeImageRef = {
+          hash: processed.hash,
+          width: processed.width,
+          height: processed.height,
+          mimeType: processed.mimeType,
+        };
+        applyRootMutation((root) => ({
+          root: updateNode(root, nodeId, (node) => ({
+            ...node,
+            images: [...(node.images ?? []), ref],
+          })),
+        }));
+        set((s) => ({ assetVersion: s.assetVersion + 1 }));
+        get().pushToast('已添加压缩插图', 'success');
+      } catch (err) {
+        get().pushToast(err instanceof Error ? err.message : '添加图片失败', 'error');
+      }
+    },
+
+    removeImageFromNode: (nodeId, hash) => {
+      applyRootMutation((root) => ({
+        root: updateNode(root, nodeId, (node) => ({
+          ...node,
+          images: (node.images ?? []).filter((img) => img.hash !== hash),
+        })),
+      }));
+    },
+
+    undo: () => {
+      const state = get();
+      const doc = state.documents.find((d) => d.id === state.activeDocId);
+      if (!doc) return;
+      const stack = state.historyByDoc[doc.id];
+      if (!stack || stack.past.length === 0) return;
+      const prevRoot = stack.past[stack.past.length - 1];
+      const updatedDoc: MindMapDocument = {
+        ...doc,
+        root: prevRoot,
+        title: prevRoot.text || doc.title,
+        updatedAt: Date.now(),
+      };
+      set((s) => ({
+        documents: s.documents.map((d) => (d.id === doc.id ? updatedDoc : d)),
+        historyByDoc: {
+          ...s.historyByDoc,
+          [doc.id]: {
+            past: stack.past.slice(0, -1),
+            future: [doc.root, ...stack.future.slice(0, MAX_HISTORY - 1)],
+          },
+        },
+        selectedNodeId: findNode(prevRoot, s.selectedNodeId ?? '') ? s.selectedNodeId : prevRoot.id,
+      }));
+      void markDocDirtyAndSave(updatedDoc);
+    },
+
+    redo: () => {
+      const state = get();
+      const doc = state.documents.find((d) => d.id === state.activeDocId);
+      if (!doc) return;
+      const stack = state.historyByDoc[doc.id];
+      if (!stack || stack.future.length === 0) return;
+      const nextRoot = stack.future[0];
+      const updatedDoc: MindMapDocument = {
+        ...doc,
+        root: nextRoot,
+        title: nextRoot.text || doc.title,
+        updatedAt: Date.now(),
+      };
+      set((s) => ({
+        documents: s.documents.map((d) => (d.id === doc.id ? updatedDoc : d)),
+        historyByDoc: {
+          ...s.historyByDoc,
+          [doc.id]: {
+            past: [...stack.past.slice(-(MAX_HISTORY - 1)), doc.root],
+            future: stack.future.slice(1),
+          },
+        },
+      }));
+      void markDocDirtyAndSave(updatedDoc);
+    },
+
+    canUndo: () => {
+      const docId = get().activeDocId;
+      return Boolean(docId && (get().historyByDoc[docId]?.past.length ?? 0) > 0);
+    },
+
+    canRedo: () => {
+      const docId = get().activeDocId;
+      return Boolean(docId && (get().historyByDoc[docId]?.future.length ?? 0) > 0);
+    },
+
+    saveSyncConfigAndRun: async (config) => {
+      await saveSyncConfig(config);
+      backoffMs = 0;
+      set({
+        syncConfig: config,
+        syncStatus: config.provider === 'none' ? 'unconfigured' : 'idle',
+        syncError: null,
+        syncModalOpen: false,
+      });
+      if (config.provider !== 'none') {
+        await get().triggerSyncNow(false);
+      }
+    },
+
+    clearSyncConfig: async () => {
+      const cfg: SyncConfig = { provider: 'none' };
+      await saveSyncConfig(cfg);
+      backoffMs = 0;
+      set({
+        syncConfig: cfg,
+        syncStatus: 'unconfigured',
+        syncError: null,
+        conflicts: [],
+      });
+      get().pushToast('已清除本地云端凭据', 'info');
+    },
+
+    triggerSyncNow: async (silent = false) => {
+      const { syncConfig } = get();
+      if (syncConfig.provider === 'none') {
+        set({ syncStatus: 'unconfigured' });
+        return;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        set({ syncStatus: 'offline' });
+        return;
+      }
+      if (syncInFlight) return;
+      syncInFlight = true;
+      set({ syncStatus: 'syncing', syncError: null });
+
+      try {
+        const adapter = createSyncAdapter(syncConfig);
+        if (!adapter) {
+          set({ syncStatus: 'unconfigured' });
+          return;
+        }
+        const res = await runSyncCycle(adapter, dbSyncPort);
+        const [freshDocs, freshFolders] = await Promise.all([getAllDocuments(), getAllFolders()]);
+
+        const activeId = get().activeDocId;
+        const stillExists = freshDocs.some((d) => d.id === activeId && d.deletedAt === null);
+        const nextActive = stillExists
+          ? activeId
+          : freshDocs.find((d) => d.deletedAt === null)?.id ?? null;
+
+        if (res.rateLimitedRetryMs) {
+          backoffMs = res.rateLimitedRetryMs;
+          set({
+            documents: freshDocs,
+            folders: freshFolders,
+            activeDocId: nextActive,
+            syncStatus: 'error',
+            syncError: '触发云端请求频率限制，已自动放慢轮询',
+          });
+          return;
+        }
+
+        backoffMs = 0;
+        set({
+          documents: freshDocs,
+          folders: freshFolders,
+          activeDocId: nextActive,
+          conflicts: res.conflicts,
+          lastSyncTime: Date.now(),
+          syncStatus: res.conflicts.length > 0 ? 'conflict' : 'synced',
+          syncError: null,
+        });
+
+        if (!silent) {
+          if (res.conflicts.length > 0) {
+            get().pushToast(`发现 ${res.conflicts.length} 处同步冲突，请选择保留版本`, 'info');
+          } else {
+            get().pushToast('云端同步完成', 'success');
+          }
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '同步失败';
+        set({ syncStatus: 'error', syncError: message });
+        if (!silent) {
+          get().pushToast(message, 'error');
+        }
+      } finally {
+        syncInFlight = false;
+      }
+    },
+
+    resolveConflict: async (conflictId, choice) => {
+      const conflict = get().conflicts.find((c) => c.id === conflictId);
+      const adapter = createSyncAdapter(get().syncConfig);
+      if (!conflict || !adapter) return;
+      try {
+        await resolveConflictAction(adapter, dbSyncPort, conflict, choice);
+        const freshDocs = await getAllDocuments();
+        const remaining = get().conflicts.filter((c) => c.id !== conflictId);
+        set({
+          documents: freshDocs,
+          conflicts: remaining,
+          syncStatus: remaining.length > 0 ? 'conflict' : 'synced',
+          lastSyncTime: Date.now(),
+        });
+        get().pushToast('冲突已解决', 'success');
+      } catch (err) {
+        get().pushToast(err instanceof Error ? err.message : '解决冲突失败', 'error');
+      }
+    },
+
+    ensureAssetLocal: async (ref) => {
+      const existing = await getAsset(ref.hash);
+      if (existing) return existing.blob;
+
+      const adapter = createSyncAdapter(get().syncConfig);
+      if (!adapter) return null;
+
+      try {
+        const bytes = await adapter.readAsset(ref.hash, ref.mimeType);
+        if (!bytes) return null;
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        const blob = new Blob([copy], { type: ref.mimeType || 'image/webp' });
+        await putAsset({
+          hash: ref.hash,
+          mimeType: ref.mimeType || 'image/webp',
+          blob,
+          width: ref.width,
+          height: ref.height,
+          syncedRemotes: [adapter.remoteKey],
+        });
+        set((s) => ({ assetVersion: s.assetVersion + 1 }));
+        return blob;
+      } catch {
+        return null;
+      }
+    },
+  };
+});

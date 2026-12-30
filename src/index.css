@@ -1,0 +1,117 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #faf9f6;
+  --bg-sidebar: #f3f1ec;
+  --bg-surface: #ffffff;
+  --bg-subtle: #edeae3;
+  --text-primary: #1c1b19;
+  --text-secondary: #5a5750;
+  --text-muted: #8a867d;
+  --border-hairline: #ddd9d0;
+  --border-strong: #c8c2b6;
+  --connector: #b8b2a6;
+  --accent: #2f5d50;
+  --accent-hover: #254b40;
+  --accent-tint: #e7f0ed;
+  --semantic-warn: #9a742b;
+  --semantic-warn-bg: #f6efe0;
+  --semantic-danger: #b43c32;
+  --semantic-danger-bg: #f8ebe9;
+  --shadow-card: 0 1px 2px rgba(28, 27, 25, 0.05), 0 0 0 1px rgba(28, 27, 25, 0.04);
+  --shadow-float: 0 8px 24px rgba(28, 27, 25, 0.1), 0 1px 3px rgba(28, 27, 25, 0.06);
+  --font-serif: 'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif;
+  --font-sans: 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', system-ui, -apple-system, sans-serif;
+}
+
+:root.dark {
+  --bg-canvas: #161614;
+  --bg-sidebar: #1f1e1b;
+  --bg-surface: #262521;
+  --bg-subtle: #2e2d28;
+  --text-primary: #eceae4;
+  --text-secondary: #a6a298;
+  --text-muted: #7a766e;
+  --border-hairline: #2e2d29;
+  --border-strong: #44423b;
+  --connector: #545047;
+  --accent: #5ca690;
+  --accent-hover: #70b7a2;
+  --accent-tint: #1e2e29;
+  --semantic-warn: #d4a652;
+  --semantic-warn-bg: #2f281b;
+  --semantic-danger: #d96b62;
+  --semantic-danger-bg: #33201e;
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --shadow-float: 0 10px 28px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+.font-serif-ink {
+  font-family: var(--font-serif);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Explicit smooth UI transitions */
+.ink-transition {
+  transition-property: background-color, border-color, color, opacity, transform, box-shadow;
+  transition-duration: 160ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Refined thin scrollbar matching paper aesthetic */
+.ink-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.ink-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ink-scroll::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+.ink-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ink-transition,
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Safe area helpers for iPhone PWA */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Mind map subtle paper grain dots */
+.mindmap-dot-bg {
+  background-image: radial-gradient(var(--border-hairline) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
