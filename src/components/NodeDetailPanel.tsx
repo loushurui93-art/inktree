@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
-import { ImagePlus, Link2, Tag, Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ExternalLink, ImagePlus, Link2, Tag, Trash2, X } from 'lucide-react';
 import type { PriorityLevel, ProgressValue } from '../types/document';
 import { findNode } from '../core/treeOps';
+import { sanitizeSafeUrl } from '../core/urlSafety';
 import { useAppStore } from '../store/useAppStore';
 import { ImageThumb } from './ImageThumb';
 
@@ -28,11 +29,23 @@ export function NodeDetailPanel() {
   const [tagDraft, setTagDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    if (!inspectorOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInspectorOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [inspectorOpen, setInspectorOpen]);
+
   if (!inspectorOpen) return null;
 
   const activeDoc = documents.find((d) => d.id === activeDocId) ?? null;
   const node = activeDoc && selectedNodeId ? findNode(activeDoc.root, selectedNodeId) : activeDoc?.root ?? null;
   if (!node) return null;
+  const rawLinkUrl = node.link?.url ?? '';
+  const safeLinkUrl = sanitizeSafeUrl(rawLinkUrl);
+  const hasInvalidLink = Boolean(rawLinkUrl.trim() && !safeLinkUrl);
 
   const handleAddTag = () => {
     const clean = tagDraft.trim().replace(/^#+/, '');
@@ -169,6 +182,22 @@ export function NodeDetailPanel() {
             placeholder="https://example.com"
             className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[13px] focus:outline-none focus:border-[var(--accent)] ink-transition"
           />
+          {hasInvalidLink && (
+            <p className="text-[11.5px] text-[var(--semantic-danger)]">
+              仅支持 http://、https:// 或 mailto: 链接
+            </p>
+          )}
+          {safeLinkUrl && (
+            <a
+              href={safeLinkUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-[12px] text-[var(--accent)] hover:underline"
+            >
+              <ExternalLink className="w-3 h-3" />
+              打开链接
+            </a>
+          )}
           {node.link?.url && (
             <input
               type="text"

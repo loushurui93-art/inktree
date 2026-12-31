@@ -199,4 +199,41 @@ describe('syncEngine 3-way sync', () => {
     expect(docs.get(doc.id)?.title).toBe('云端修改版');
     expect(docs.get(resolved.createdCopy!.id)?.title).toContain('本地副本');
   });
+
+  it('uploads local docs safely without trashing when switching remoteKey', async () => {
+    const adapter = new MemoryAdapter();
+    const { port, docs, metas } = createMemoryPort();
+
+    const doc = createDocument('切换云端前已同步');
+    docs.set(doc.id, doc);
+    // Previously synced to a DIFFERENT cloud remote
+    metas.set(doc.id, {
+      docId: doc.id,
+      remoteKey: 'github:old-user/old-repo@main:inktree',
+      lastSyncedRemoteVersion: 'old-sha-123',
+      lastSyncedAt: Date.now() - 10_000,
+      localDirty: false,
+    });
+
+    const res = await runSyncCycle(adapter, port);
+    expect(res.trashedLocal).toBe(0);
+    expect(res.uploaded).toBe(1);
+    expect(docs.get(doc.id)?.deletedAt).toBeNull();
+    expect(adapter.maps.has(doc.id)).toBe(true);
+    expect(metas.get(doc.id)?.remoteKey).toBe(adapter.remoteKey);
+  });
+
+  it('isolates a corrupted remote JSON file without aborting other docs', async () => {
+    const adapter = new MemoryAdapter();
+    const { port, docs } = createMemoryPort();
+
+    const goodDoc = createDocument('正常远端导图');
+    adapter.maps.set('bad_doc', { content: '{not-valid-json', version: 'v1' });
+    adapter.maps.set(goodDoc.id, { content: JSON.stringify(goodDoc), version: 'v2' });
+
+    const res = await runSyncCycle(adapter, port);
+    expect(res.downloaded).toBe(1);
+    expect(res.errors).toHaveLength(1);
+    expect(docs.get(goodDoc.id)?.title).toBe('正常远端导图');
+  });
 });

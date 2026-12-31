@@ -1,6 +1,8 @@
 import type { Folder, MindMapDocument, StoredAsset } from '../types/document';
 import {
+  SyncAuthError,
   SyncConflictError,
+  SyncNetworkError,
   SyncRateLimitError,
   type FoldersSyncMeta,
   type SyncAdapter,
@@ -34,6 +36,7 @@ export interface SyncRunResult {
   deletedRemote: number;
   trashedLocal: number;
   conflicts: SyncConflict[];
+  errors: string[];
   rateLimitedRetryMs?: number;
 }
 
@@ -98,12 +101,21 @@ export async function runSyncCycle(
     deletedRemote: 0,
     trashedLocal: 0,
     conflicts: [],
+    errors: [],
   };
+
+  const remoteKey = adapter.remoteKey;
 
   try {
     // 1. Sync folders.json (last-write-wins merge per folder ID)
     const localFolders = await port.getAllFolders();
-    const foldersMeta = await port.getFoldersSyncMeta();
+    const rawFoldersMeta = await port.getFoldersSyncMeta();
+    const foldersMetaMatches =
+      !rawFoldersMeta.remoteKey || rawFoldersMeta.remoteKey === remoteKey;
+    const foldersMeta: FoldersSyncMeta = foldersMetaMatches
+      ? rawFoldersMeta
+      : { remoteKey, lastSyncedRemoteVersion: null, lastSyncedAt: null, localDirty: true };
+
     const remoteFoldersFile = await adapter.readFolders();
     if (remoteFoldersFile) {
       try {
@@ -115,30 +127,40 @@ export async function runSyncCycle(
 
           const needsRemotePush =
             foldersMeta.localDirty ||
-            JSON.stringify(remoteFolders.sort((a, b) => a.id.localeCompare(b.id))) !==
+            JSON.stringify(remoteFolders.slice().sort((a, b) => a.id.localeCompare(b.id))) !==
               JSON.stringify(merged.slice().sort((a, b) => a.id.localeCompare(b.id)));
 
           if (needsRemotePush) {
             const saved = await adapter.writeFolders(mergedJson, remoteFoldersFile.version);
             await port.saveFoldersSyncMeta({
+              remoteKey,
               lastSyncedRemoteVersion: saved.version,
               lastSyncedAt: Date.now(),
               localDirty: false,
             });
           } else {
             await port.saveFoldersSyncMeta({
+              remoteKey,
               lastSyncedRemoteVersion: remoteFoldersFile.version,
               lastSyncedAt: Date.now(),
               localDirty: false,
             });
           }
         }
-      } catch {
-        // Ignore malformed remote folders.json
+      } catch (err) {
+        if (
+          err instanceof SyncAuthError ||
+          err instanceof SyncRateLimitError ||
+          err instanceof SyncNetworkError
+        ) {
+          throw err;
+        }
+        result.errors.push(`folders.json 解析或同步失败：${err instanceof Error ? err.message : String(err)}`);
       }
     } else if (localFolders.length > 0) {
       const saved = await adapter.writeFolders(JSON.stringify(localFolders, null, 2), null);
       await port.saveFoldersSyncMeta({
+        remoteKey,
         lastSyncedRemoteVersion: saved.version,
         lastSyncedAt: Date.now(),
         localDirty: false,
@@ -165,85 +187,27 @@ export async function runSyncCycle(
     for (const docId of allDocIds) {
       const remoteMeta = remoteById.get(docId);
       const localDoc = localById.get(docId);
-      const meta = metaById.get(docId);
+      const rawMeta = metaById.get(docId);
+      // If user switched to a different remoteKey (e.g. GitHub -> WebDAV or another repo),
+      // treat baseline as un-synced so local documents upload safely instead of being trashed!
+      const meta: SyncMetaRecord | undefined =
+        rawMeta && (!rawMeta.remoteKey || rawMeta.remoteKey === remoteKey)
+          ? rawMeta
+          : undefined;
 
-      // Case A: Locally permanently purged -> delete remote copy
-      if (!localDoc && meta?.localPurged) {
-        if (remoteMeta) {
-          await adapter.deleteMap(docId, remoteMeta.version);
-          result.deletedRemote += 1;
-        }
-        await port.deleteSyncMeta(docId);
-        continue;
-      }
-
-      // Case B: Only exists remotely (new doc from another device)
-      if (remoteMeta && !localDoc) {
-        // If we had synced it previously and user removed it locally without tombstone, ignore or re-pull
-        const fetched = await adapter.readMap(docId);
-        if (!fetched) continue;
-        const remoteDoc = importFromJson(fetched.content);
-        remoteDoc.id = docId;
-        await port.putDocument(remoteDoc);
-        await port.putSyncMeta({
-          docId,
-          lastSyncedRemoteVersion: fetched.version,
-          lastSyncedAt: Date.now(),
-          localDirty: false,
-        });
-        result.downloaded += 1;
-        continue;
-      }
-
-      // Case C: Only exists locally (not on remote)
-      if (localDoc && !remoteMeta) {
-        if (!meta?.lastSyncedRemoteVersion) {
-          // Brand new local document -> upload assets first, then map JSON
-          await uploadMissingAssets(adapter, port, localDoc);
-          const written = await adapter.writeMap(docId, JSON.stringify(localDoc, null, 2), null);
-          await port.putSyncMeta({
-            docId,
-            lastSyncedRemoteVersion: written.version,
-            lastSyncedAt: Date.now(),
-            localDirty: false,
-          });
-          result.uploaded += 1;
-        } else if (meta.localDirty) {
-          // Remote deleted while local also edited -> conflict!
-          result.conflicts.push({
-            id: generateId('cf'),
-            docId,
-            docTitle: localDoc.title,
-            localDoc,
-            remoteDoc: null,
-            remoteVersion: null,
-            reason: 'remote_deleted',
-            detectedAt: Date.now(),
-          });
-        } else {
-          // Remote deleted cleanly -> soft-trash locally to prevent accidental loss
-          if (localDoc.deletedAt === null) {
-            await port.putDocument({ ...localDoc, deletedAt: Date.now() });
-            result.trashedLocal += 1;
-          } else {
-            await port.deleteDocumentHard(docId);
+      try {
+        // Case A: Locally permanently purged on THIS remote -> delete remote copy
+        if (!localDoc && meta?.localPurged) {
+          if (remoteMeta) {
+            await adapter.deleteMap(docId, remoteMeta.version);
+            result.deletedRemote += 1;
           }
           await port.deleteSyncMeta(docId);
-        }
-        continue;
-      }
-
-      // Case D: Exists both locally and remotely
-      if (localDoc && remoteMeta) {
-        const remoteChanged =
-          !meta?.lastSyncedRemoteVersion || remoteMeta.version !== meta.lastSyncedRemoteVersion;
-        const localDirty = Boolean(meta?.localDirty);
-
-        if (!remoteChanged && !localDirty) {
           continue;
         }
 
-        if (remoteChanged && !localDirty) {
+        // Case B: Only exists remotely (new doc from another device)
+        if (remoteMeta && !localDoc) {
           const fetched = await adapter.readMap(docId);
           if (!fetched) continue;
           const remoteDoc = importFromJson(fetched.content);
@@ -251,6 +215,7 @@ export async function runSyncCycle(
           await port.putDocument(remoteDoc);
           await port.putSyncMeta({
             docId,
+            remoteKey,
             lastSyncedRemoteVersion: fetched.version,
             lastSyncedAt: Date.now(),
             localDirty: false,
@@ -259,73 +224,155 @@ export async function runSyncCycle(
           continue;
         }
 
-        if (!remoteChanged && localDirty) {
-          try {
+        // Case C: Only exists locally (not on remote)
+        if (localDoc && !remoteMeta) {
+          if (!meta?.lastSyncedRemoteVersion) {
+            // Brand new local document (or first sync to a newly switched remote)
             await uploadMissingAssets(adapter, port, localDoc);
-            const written = await adapter.writeMap(
-              docId,
-              JSON.stringify(localDoc, null, 2),
-              meta?.lastSyncedRemoteVersion ?? remoteMeta.version
-            );
+            const written = await adapter.writeMap(docId, JSON.stringify(localDoc, null, 2), null);
             await port.putSyncMeta({
               docId,
+              remoteKey,
               lastSyncedRemoteVersion: written.version,
               lastSyncedAt: Date.now(),
               localDirty: false,
             });
             result.uploaded += 1;
-          } catch (err) {
-            if (err instanceof SyncConflictError) {
-              const latest = await adapter.readMap(docId);
-              if (latest) {
-                const remoteDoc = importFromJson(latest.content);
-                remoteDoc.id = docId;
-                result.conflicts.push({
-                  id: generateId('cf'),
-                  docId,
-                  docTitle: localDoc.title,
-                  localDoc,
-                  remoteDoc,
-                  remoteVersion: latest.version,
-                  reason: 'both_modified',
-                  detectedAt: Date.now(),
-                });
-              }
+          } else if (meta.localDirty) {
+            // Remote deleted while local also edited -> conflict!
+            result.conflicts.push({
+              id: generateId('cf'),
+              docId,
+              docTitle: localDoc.title,
+              localDoc,
+              remoteDoc: null,
+              remoteVersion: null,
+              reason: 'remote_deleted',
+              detectedAt: Date.now(),
+            });
+          } else {
+            // Remote deleted cleanly -> soft-trash locally to prevent accidental loss
+            if (localDoc.deletedAt === null) {
+              await port.putDocument({ ...localDoc, deletedAt: Date.now() });
+              result.trashedLocal += 1;
             } else {
-              throw err;
+              await port.deleteDocumentHard(docId);
             }
+            await port.deleteSyncMeta(docId);
           }
           continue;
         }
 
-        // Both remote changed and local dirty -> real conflict
-        const latest = await adapter.readMap(docId);
-        if (latest) {
-          const remoteDoc = importFromJson(latest.content);
-          remoteDoc.id = docId;
-          // Auto-skip conflict if identical content
-          if (JSON.stringify(remoteDoc.root) === JSON.stringify(localDoc.root) &&
-              remoteDoc.title === localDoc.title &&
-              remoteDoc.deletedAt === localDoc.deletedAt) {
+        // Case D: Exists both locally and remotely
+        if (localDoc && remoteMeta) {
+          const remoteChanged =
+            !meta?.lastSyncedRemoteVersion || remoteMeta.version !== meta.lastSyncedRemoteVersion;
+          const localDirty = !meta || Boolean(meta.localDirty);
+
+          if (!remoteChanged && !localDirty) {
+            continue;
+          }
+
+          if (remoteChanged && !localDirty) {
+            const fetched = await adapter.readMap(docId);
+            if (!fetched) continue;
+            const remoteDoc = importFromJson(fetched.content);
+            remoteDoc.id = docId;
+            await port.putDocument(remoteDoc);
             await port.putSyncMeta({
               docId,
-              lastSyncedRemoteVersion: latest.version,
+              remoteKey,
+              lastSyncedRemoteVersion: fetched.version,
               lastSyncedAt: Date.now(),
               localDirty: false,
             });
+            result.downloaded += 1;
             continue;
           }
-          result.conflicts.push({
-            id: generateId('cf'),
-            docId,
-            docTitle: localDoc.title,
-            localDoc,
-            remoteDoc,
-            remoteVersion: latest.version,
-            reason: 'both_modified',
-            detectedAt: Date.now(),
-          });
+
+          if (!remoteChanged && localDirty) {
+            try {
+              await uploadMissingAssets(adapter, port, localDoc);
+              const written = await adapter.writeMap(
+                docId,
+                JSON.stringify(localDoc, null, 2),
+                meta?.lastSyncedRemoteVersion ?? remoteMeta.version
+              );
+              await port.putSyncMeta({
+                docId,
+                remoteKey,
+                lastSyncedRemoteVersion: written.version,
+                lastSyncedAt: Date.now(),
+                localDirty: false,
+              });
+              result.uploaded += 1;
+            } catch (err) {
+              if (err instanceof SyncConflictError) {
+                const latest = await adapter.readMap(docId);
+                if (latest) {
+                  const remoteDoc = importFromJson(latest.content);
+                  remoteDoc.id = docId;
+                  result.conflicts.push({
+                    id: generateId('cf'),
+                    docId,
+                    docTitle: localDoc.title,
+                    localDoc,
+                    remoteDoc,
+                    remoteVersion: latest.version,
+                    reason: 'both_modified',
+                    detectedAt: Date.now(),
+                  });
+                }
+              } else {
+                throw err;
+              }
+            }
+            continue;
+          }
+
+          // Both remote changed and local dirty (or newly switched remote with same docId)
+          const latest = await adapter.readMap(docId);
+          if (latest) {
+            const remoteDoc = importFromJson(latest.content);
+            remoteDoc.id = docId;
+            // Auto-skip conflict if identical content
+            if (
+              JSON.stringify(remoteDoc.root) === JSON.stringify(localDoc.root) &&
+              remoteDoc.title === localDoc.title &&
+              remoteDoc.deletedAt === localDoc.deletedAt
+            ) {
+              await port.putSyncMeta({
+                docId,
+                remoteKey,
+                lastSyncedRemoteVersion: latest.version,
+                lastSyncedAt: Date.now(),
+                localDirty: false,
+              });
+              continue;
+            }
+            result.conflicts.push({
+              id: generateId('cf'),
+              docId,
+              docTitle: localDoc.title,
+              localDoc,
+              remoteDoc,
+              remoteVersion: latest.version,
+              reason: 'both_modified',
+              detectedAt: Date.now(),
+            });
+          }
         }
+      } catch (err) {
+        if (
+          err instanceof SyncAuthError ||
+          err instanceof SyncRateLimitError ||
+          err instanceof SyncNetworkError
+        ) {
+          throw err;
+        }
+        result.errors.push(
+          `导图 ${localDoc?.title ?? docId} 同步异常：${err instanceof Error ? err.message : String(err)}`
+        );
       }
     }
 
@@ -344,11 +391,14 @@ export async function resolveConflictAction(
   conflict: SyncConflict,
   choice: 'keep_remote' | 'keep_local' | 'save_as_copy'
 ): Promise<{ createdCopy?: MindMapDocument }> {
+  const remoteKey = adapter.remoteKey;
+
   if (choice === 'keep_remote') {
     if (conflict.remoteDoc) {
       await port.putDocument(conflict.remoteDoc);
       await port.putSyncMeta({
         docId: conflict.docId,
+        remoteKey,
         lastSyncedRemoteVersion: conflict.remoteVersion,
         lastSyncedAt: Date.now(),
         localDirty: false,
@@ -370,6 +420,7 @@ export async function resolveConflictAction(
     await port.putDocument(conflict.localDoc);
     await port.putSyncMeta({
       docId: conflict.docId,
+      remoteKey,
       lastSyncedRemoteVersion: written.version,
       lastSyncedAt: Date.now(),
       localDirty: false,
@@ -393,6 +444,7 @@ export async function resolveConflictAction(
     await port.putDocument(conflict.remoteDoc);
     await port.putSyncMeta({
       docId: conflict.docId,
+      remoteKey,
       lastSyncedRemoteVersion: conflict.remoteVersion,
       lastSyncedAt: now,
       localDirty: false,
@@ -405,6 +457,7 @@ export async function resolveConflictAction(
   await port.putDocument(copyDoc);
   await port.putSyncMeta({
     docId: copyId,
+    remoteKey,
     lastSyncedRemoteVersion: null,
     lastSyncedAt: null,
     localDirty: true,
@@ -415,6 +468,7 @@ export async function resolveConflictAction(
     const written = await adapter.writeMap(copyId, JSON.stringify(copyDoc, null, 2), null);
     await port.putSyncMeta({
       docId: copyId,
+      remoteKey,
       lastSyncedRemoteVersion: written.version,
       lastSyncedAt: Date.now(),
       localDirty: false,

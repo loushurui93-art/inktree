@@ -1,9 +1,9 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, FileCode2, FileImage, FileJson, FileText, Upload, X } from 'lucide-react';
 import { computeMindMapLayout } from '../core/mindMapLayout';
 import { exportToJson, exportToMarkdown, importFromJson, importFromMarkdown } from '../core/markdownCodec';
 import { buildStandaloneSvg, exportSvgAsPng, sanitizeFilename, triggerDownload } from '../core/exportCanvas';
-import { collectAssetHashes } from '../core/treeOps';
+import { collectAssetRefs } from '../core/treeOps';
 import { useAppStore } from '../store/useAppStore';
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -31,17 +31,26 @@ export function ExportModal() {
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, setExportModalOpen]);
+
   if (!open) return null;
   const activeDoc = documents.find((d) => d.id === activeDocId) ?? null;
 
   const collectDataUrls = async (): Promise<Map<string, string>> => {
     const map = new Map<string, string>();
     if (!activeDoc) return map;
-    const hashes = collectAssetHashes(activeDoc.root);
-    for (const hash of hashes) {
-      const blob = await ensureAssetLocal({ hash, width: 100, height: 100, mimeType: 'image/webp' });
+    const refs = collectAssetRefs(activeDoc.root);
+    for (const ref of refs) {
+      const blob = await ensureAssetLocal(ref);
       if (blob) {
-        map.set(hash, await blobToDataUrl(blob));
+        map.set(ref.hash, await blobToDataUrl(blob));
       }
     }
     return map;

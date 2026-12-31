@@ -4,11 +4,11 @@
  * 用途：
  *   iPhone Safari PWA（纯浏览器环境）受 CORS 跨域限制，无法直连坚果云 WebDAV。
  *   你可以在自己的 Cloudflare 账号部署本脚本（免费额度每天 10 万次请求，存纯文本导图绰绰有余）。
- *   Windows / Android 原生客户端（阶段三 Tauri 2.0）可直接连接坚果云，无需部署此脚本。
+ *   Windows / Android 原生客户端（Tauri 2.0）可直接连接坚果云，无需部署此脚本。
  *
  * 安全说明：
- *   本脚本严格限制「允许的来源域名 (ALLOWED_ORIGIN)」和「目标 WebDAV 根路径 (TARGET_WEBDAV_BASE)」，
- *   不会成为公共开放代理，也不会记录或修改你的账号密码。
+ *   本脚本严格校验「允许的浏览器来源域名 (ALLOWED_ORIGIN)」，拒绝无 Origin 的非浏览器调用，
+ *   并对解码后的相对路径与目标 URL 进行前缀锁定，防止路径穿越与 SSRF。
  *
  * 部署步骤：
  *   1. 登录 Cloudflare Dashboard → Workers & Pages → Create Worker。
@@ -38,32 +38,53 @@ function corsHeaders(origin) {
 export default {
   async fetch(request, env) {
     const allowedOrigin = (env.ALLOWED_ORIGIN || DEFAULT_ALLOWED_ORIGIN).replace(/\/+$/, '');
-    const targetBase = (env.TARGET_WEBDAV_BASE || DEFAULT_TARGET_WEBDAV_BASE).replace(/\/+$/, '');
+    const targetBaseStr = (env.TARGET_WEBDAV_BASE || DEFAULT_TARGET_WEBDAV_BASE).replace(/\/+$/, '');
     const requestOrigin = request.headers.get('Origin') || '';
 
-    if (requestOrigin && requestOrigin !== allowedOrigin) {
+    // Reject missing or mismatched Origin to prevent non-browser abuse
+    if (!requestOrigin || requestOrigin !== allowedOrigin) {
       return new Response('Forbidden origin', { status: 403 });
     }
 
-    const headers = corsHeaders(requestOrigin || allowedOrigin);
+    const headers = corsHeaders(allowedOrigin);
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers });
     }
 
     const url = new URL(request.url);
-    const relativePath = url.pathname.replace(/^\/+/, '');
-    if (relativePath.includes('..')) {
+    const rawRelative = url.pathname.replace(/^\/+/, '');
+    let decodedRelative = '';
+    try {
+      decodedRelative = decodeURIComponent(rawRelative);
+    } catch {
+      return new Response('Malformed path encoding', { status: 400, headers });
+    }
+
+    if (
+      decodedRelative.includes('..') ||
+      decodedRelative.includes('\\') ||
+      decodedRelative.includes('\0')
+    ) {
       return new Response('Invalid path', { status: 400, headers });
     }
 
-    const upstreamUrl = relativePath ? `${targetBase}/${relativePath}${url.search}` : `${targetBase}/`;
+    const baseUrl = new URL(`${targetBaseStr}/`);
+    const upstreamUrl = new URL(rawRelative, baseUrl);
+    if (
+      upstreamUrl.origin !== baseUrl.origin ||
+      !upstreamUrl.pathname.startsWith(baseUrl.pathname)
+    ) {
+      return new Response('Invalid upstream target', { status: 400, headers });
+    }
+    upstreamUrl.search = url.search;
+
     const forwardHeaders = new Headers();
     for (const name of ['authorization', 'content-type', 'depth', 'if-match', 'overwrite', 'if-none-match']) {
       const value = request.headers.get(name);
       if (value) forwardHeaders.set(name, value);
     }
 
-    const upstreamResp = await fetch(upstreamUrl, {
+    const upstreamResp = await fetch(upstreamUrl.toString(), {
       method: request.method,
       headers: forwardHeaders,
       body: ['GET', 'HEAD', 'OPTIONS'].includes(request.method) ? undefined : request.body,

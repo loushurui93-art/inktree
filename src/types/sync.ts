@@ -9,6 +9,7 @@ export interface RemoteFileMeta {
 
 export interface SyncMetaRecord {
   docId: string;
+  remoteKey?: string;
   lastSyncedRemoteVersion: string | null;
   lastSyncedAt: number | null;
   localDirty: boolean;
@@ -16,6 +17,7 @@ export interface SyncMetaRecord {
 }
 
 export interface FoldersSyncMeta {
+  remoteKey?: string;
   lastSyncedRemoteVersion: string | null;
   lastSyncedAt: number | null;
   localDirty: boolean;

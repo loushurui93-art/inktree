@@ -114,6 +114,49 @@ export async function markAssetSyncedRemote(hash: string, remoteKey: string): Pr
   await db.put('assets', { ...existing, syncedRemotes: Array.from(list) });
 }
 
+export async function pruneUnusedAssets(referencedHashes: Set<string>): Promise<number> {
+  const db = await getDb();
+  const keys = await db.getAllKeys('assets');
+  let removed = 0;
+  const tx = db.transaction('assets', 'readwrite');
+  for (const key of keys) {
+    if (!referencedHashes.has(key)) {
+      await tx.store.delete(key);
+      removed += 1;
+    }
+  }
+  await tx.done;
+  return removed;
+}
+
+export async function resetSyncMetaForNewRemote(newRemoteKey: string): Promise<void> {
+  const db = await getDb();
+  const metas = await db.getAll('syncMeta');
+  const tx = db.transaction('syncMeta', 'readwrite');
+  for (const meta of metas) {
+    if (meta.remoteKey !== newRemoteKey) {
+      await tx.store.put({
+        docId: meta.docId,
+        remoteKey: newRemoteKey,
+        lastSyncedRemoteVersion: null,
+        lastSyncedAt: null,
+        localDirty: true,
+        localPurged: false,
+      });
+    }
+  }
+  await tx.done;
+  const fMeta = await loadFoldersSyncMeta();
+  if (fMeta.remoteKey !== newRemoteKey) {
+    await saveFoldersSyncMeta({
+      remoteKey: newRemoteKey,
+      lastSyncedRemoteVersion: null,
+      lastSyncedAt: null,
+      localDirty: true,
+    });
+  }
+}
+
 export async function getAllSyncMeta(): Promise<SyncMetaRecord[]> {
   const db = await getDb();
   return db.getAll('syncMeta');

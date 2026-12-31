@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { CheckSquare, ExternalLink, FileText, Square } from 'lucide-react';
 import type { LayoutNode } from '../core/mindMapLayout';
 import type { NodeImageRef } from '../types/document';
+import { sanitizeSafeUrl } from '../core/urlSafety';
 import { ProgressRing } from './ProgressRing';
 import { ImageThumb } from './ImageThumb';
 
@@ -56,6 +57,7 @@ export function MindMapNodeCard({
   const isRoot = depth === 0;
   const isL1 = depth === 1;
   const hasChildren = node.children.length > 0;
+  const safeLinkUrl = sanitizeSafeUrl(node.link?.url);
 
   useEffect(() => {
     const el = cardRef.current;
@@ -239,14 +241,14 @@ export function MindMapNodeCard({
           </button>
         )}
 
-        {node.link?.url && (
+        {safeLinkUrl && (
           <a
-            href={node.link.url}
+            href={safeLinkUrl}
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
             className="mt-0.5 shrink-0 text-[var(--accent)] hover:opacity-80"
-            title={node.link.url}
+            title={safeLinkUrl}
             aria-label="打开超链接"
           >
             <ExternalLink className="w-3.5 h-3.5" />

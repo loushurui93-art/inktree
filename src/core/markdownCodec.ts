@@ -1,5 +1,6 @@
 import type { MindMapDocument, MindNode, PriorityLevel, ProgressValue } from '../types/document';
 import { createNode, generateId } from './treeOps';
+import { sanitizeSafeUrl } from './urlSafety';
 
 function formatNodeLine(node: MindNode): string {
   const parts: string[] = [];
@@ -89,7 +90,10 @@ function parseNodeContent(raw: string): Partial<MindNode> {
   // Markdown link [label](url)
   const linkMatch = rest.match(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/);
   if (linkMatch) {
-    patch.link = { label: linkMatch[1], url: linkMatch[2] };
+    const safeUrl = sanitizeSafeUrl(linkMatch[2]);
+    if (safeUrl) {
+      patch.link = { label: linkMatch[1], url: safeUrl };
+    }
     rest = rest.replace(linkMatch[0], linkMatch[1]);
   }
 
@@ -224,11 +228,12 @@ export function importFromJson(raw: string): MindMapDocument {
 }
 
 function normalizeNode(node: Partial<MindNode>): MindNode {
+  const safeUrl = node.link?.url ? sanitizeSafeUrl(String(node.link.url)) : null;
   return {
     id: typeof node.id === 'string' && node.id ? node.id : generateId('n'),
     text: typeof node.text === 'string' ? node.text : '',
     ...(node.note ? { note: String(node.note) } : {}),
-    ...(node.link && node.link.url ? { link: { url: String(node.link.url), label: node.link.label } } : {}),
+    ...(safeUrl ? { link: { url: safeUrl, label: node.link?.label ? String(node.link.label) : undefined } } : {}),
     ...(Array.isArray(node.tags) && node.tags.length > 0 ? { tags: node.tags.map(String) } : {}),
     ...(node.todo === 'open' || node.todo === 'done' ? { todo: node.todo } : {}),
     ...(typeof node.progress === 'number' ? { progress: node.progress as ProgressValue } : {}),

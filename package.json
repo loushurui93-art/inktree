@@ -1,7 +1,7 @@
 {
   "name": "inktree",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "墨纲 · InkTree — 本地优先、自带云端（BYOC）的双视图大纲与思维导图软件",
   "scripts": {

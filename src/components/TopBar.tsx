@@ -234,7 +234,9 @@ export function TopBar() {
               type="button"
               onClick={undo}
               disabled={!canUndo}
-              className="hidden sm:inline-flex p-2 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none ink-transition cursor-pointer"
+              className={`${
+                canUndo ? 'inline-flex' : 'hidden sm:inline-flex'
+              } p-2 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none ink-transition cursor-pointer`}
               title="撤销 (Ctrl+Z)"
               aria-label="撤销"
             >

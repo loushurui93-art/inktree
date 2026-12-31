@@ -20,6 +20,14 @@ function extFromMime(mimeType?: string): string {
   return 'webp';
 }
 
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function findElementsByLocalName(parent: Element | Document, localName: string): Element[] {
   const result: Element[] = [];
   const all = parent.getElementsByTagName('*');
@@ -84,13 +92,32 @@ export class WebDavSyncAdapter implements SyncAdapter {
   }
 
   private async mkcol(relPath: string): Promise<void> {
+    const clean = relPath.replace(/^\/+|\/+$/g, '');
     const res = await getHttpClient().request({
-      url: this.resolveUrl(relPath),
+      url: this.resolveUrl(clean),
       method: 'MKCOL',
       headers: this.headers(),
     });
-    // 201 Created, 405 Method Not Allowed (already exists), 301/409
-    if (res.status === 201 || res.status === 405 || res.status === 301 || res.status === 409) {
+    // 201 Created, 405 Method Not Allowed (already exists), 301
+    if (res.status === 201 || res.status === 405 || res.status === 301) {
+      return;
+    }
+    // 409 Conflict can mean missing parent collection -> create parent recursively then retry
+    if (res.status === 409 && clean.includes('/')) {
+      const parent = clean.slice(0, clean.lastIndexOf('/'));
+      await this.mkcol(parent);
+      const retry = await getHttpClient().request({
+        url: this.resolveUrl(clean),
+        method: 'MKCOL',
+        headers: this.headers(),
+      });
+      if (retry.status === 201 || retry.status === 405 || retry.status === 301 || retry.status === 409) {
+        return;
+      }
+      this.handleCommonErrors(retry);
+      return;
+    }
+    if (res.status === 409) {
       return;
     }
     this.handleCommonErrors(res);
@@ -178,7 +205,8 @@ export class WebDavSyncAdapter implements SyncAdapter {
       const modEl = findElementsByLocalName(resp, 'getlastmodified')[0];
       if (!hrefEl?.textContent) continue;
 
-      const decodedHref = decodeURIComponent(hrefEl.textContent).replace(/\/+$/, '');
+      const decodedHref = safeDecodeURIComponent(hrefEl.textContent).replace(/\/+$/, '');
+      if (decodedHref.endsWith('/maps') || decodedHref === 'maps') continue;
       const name = decodedHref.split('/').pop() || '';
       if (!name.endsWith('.json')) continue;
 

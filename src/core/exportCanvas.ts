@@ -112,20 +112,52 @@ export function buildStandaloneSvg(
     const lineHeight = isRoot ? 24 : 20;
 
     let cursorY = item.y + (isRoot ? 12 : 9) + fontSize;
+    let inlineX = item.x + padX;
     if (item.node.todo) {
       const boxY = cursorY - fontSize + 3;
       const boxFill = item.node.todo === 'done' ? p.accent : 'none';
       parts.push(
-        `<rect x="${item.x + padX}" y="${boxY}" width="12" height="12" rx="3" fill="${boxFill}" stroke="${p.accent}" stroke-width="1.5" />`
+        `<rect x="${inlineX}" y="${boxY}" width="12" height="12" rx="3" fill="${boxFill}" stroke="${p.accent}" stroke-width="1.5" />`
       );
       if (item.node.todo === 'done') {
         parts.push(
-          `<path d="M ${item.x + padX + 3} ${boxY + 6} L ${item.x + padX + 5.3} ${boxY + 8.5} L ${item.x + padX + 9.2} ${boxY + 3.8}" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />`
+          `<path d="M ${inlineX + 3} ${boxY + 6} L ${inlineX + 5.3} ${boxY + 8.5} L ${inlineX + 9.2} ${boxY + 3.8}" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />`
         );
       }
+      inlineX += 18;
     }
 
-    const textStartX = item.x + padX + (item.node.todo ? 18 : 0);
+    if (item.node.priority) {
+      const pColors: Record<1 | 2 | 3, { bg: string; fg: string }> = {
+        1: { bg: theme === 'dark' ? '#33201E' : '#F8EBE9', fg: theme === 'dark' ? '#D96B62' : '#B43C32' },
+        2: { bg: theme === 'dark' ? '#2F281B' : '#F6EFE0', fg: theme === 'dark' ? '#D4A652' : '#9A742B' },
+        3: { bg: p.tagBg, fg: p.tagText },
+      };
+      const pc = pColors[item.node.priority];
+      const py = cursorY - fontSize + 2;
+      parts.push(`<rect x="${inlineX}" y="${py}" width="22" height="14" rx="4" fill="${pc.bg}" />`);
+      parts.push(
+        `<text x="${inlineX + 11}" y="${py + 10.5}" text-anchor="middle" font-size="9.5" font-weight="600" fill="${pc.fg}">P${item.node.priority}</text>`
+      );
+      inlineX += 27;
+    }
+
+    if (item.node.progress !== undefined) {
+      const r = 5;
+      const cx = inlineX + 6;
+      const cy = cursorY - fontSize + 9;
+      const circ = 2 * Math.PI * r;
+      const dashOffset = circ * (1 - item.node.progress / 100);
+      parts.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${p.border}" stroke-width="2" />`);
+      if (item.node.progress > 0) {
+        parts.push(
+          `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${p.accent}" stroke-width="2" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 ${cx} ${cy})" stroke-linecap="round" />`
+        );
+      }
+      inlineX += 17;
+    }
+
+    const textStartX = inlineX;
     for (const line of lines) {
       const textDec = item.node.todo === 'done' ? ' text-decoration="line-through"' : '';
       const textFill = item.node.todo === 'done' ? p.inkSecondary : p.ink;

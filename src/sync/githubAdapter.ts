@@ -13,6 +13,16 @@ function trimSlashes(s: string): string {
   return s.replace(/^\/+|\/+$/g, '');
 }
 
+function sanitizeBasePath(raw: string): string {
+  const cleaned = trimSlashes(raw || 'inktree');
+  if (!cleaned) return 'inktree';
+  const segments = cleaned.split('/').filter(Boolean);
+  if (segments.some((seg) => seg === '..' || seg === '.' || seg.includes('\\'))) {
+    throw new Error('同步目录路径非法，不能包含 .. 或 \\');
+  }
+  return segments.join('/');
+}
+
 function encodePathSegments(path: string): string {
   return path
     .split('/')
@@ -40,7 +50,7 @@ export class GithubSyncAdapter implements SyncAdapter {
       repo: cfg.repo.trim(),
       branch: cfg.branch.trim() || 'main',
       token: cfg.token.trim(),
-      basePath: trimSlashes(cfg.basePath || 'inktree'),
+      basePath: sanitizeBasePath(cfg.basePath || 'inktree'),
     };
     this.apiBase = (cfg.apiBaseUrl?.trim() || 'https://api.github.com').replace(/\/+$/, '');
     this.basePath = this.cfg.basePath;
@@ -317,14 +327,8 @@ export class GithubSyncAdapter implements SyncAdapter {
 
   async writeAsset(hash: string, bytes: Uint8Array, mimeType: string): Promise<void> {
     const relPath = `assets/${hash}.${extFromMime(mimeType)}`;
-    // Check if immutable content-addressed asset already exists
-    const headRes = await getHttpClient().request({
-      url: this.contentUrl(relPath, true),
-      method: 'GET',
-      headers: this.headers(),
-    });
-    if (headRes.status === 200) return;
-
+    // Directly PUT without sha: immutable content-addressed asset returns 422 if already present,
+    // saving a full GET blob download on every upload check.
     const res = await getHttpClient().request({
       url: this.contentUrl(relPath, false),
       method: 'PUT',
@@ -335,9 +339,16 @@ export class GithubSyncAdapter implements SyncAdapter {
         branch: this.cfg.branch,
       }),
     });
-    if (res.status === 200 || res.status === 201 || res.status === 422) {
-      // 422 usually indicates file already exists without sha (immutable asset)
+    if (res.status === 200 || res.status === 201) {
       return;
+    }
+    if (res.status === 422) {
+      const txt = await res.text();
+      if (txt.toLowerCase().includes('sha')) {
+        // Already exists on remote (immutable content-addressed file)
+        return;
+      }
+      throw new Error(`上传图片校验失败：${txt}`);
     }
     this.handleCommonErrors(res);
     throw new Error(`上传图片资源失败（HTTP ${res.status}）`);

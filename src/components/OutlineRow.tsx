@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { MindNode } from '../types/document';
 import { countDescendants } from '../core/treeOps';
+import { sanitizeSafeUrl } from '../core/urlSafety';
 import { useAppStore } from '../store/useAppStore';
 import { ProgressRing } from './ProgressRing';
 import { ImageThumb } from './ImageThumb';
@@ -174,6 +175,7 @@ export function OutlineRow({
   };
 
   const hiddenCount = node.collapsed ? countDescendants(node) : 0;
+  const safeLinkUrl = sanitizeSafeUrl(node.link?.url);
 
   return (
     <div
@@ -339,7 +341,7 @@ export function OutlineRow({
         </div>
 
         {/* Tags & Hyperlink row */}
-        {((node.tags && node.tags.length > 0) || node.link?.url) && (
+        {((node.tags && node.tags.length > 0) || safeLinkUrl) && (
           <div className="flex flex-wrap items-center gap-1.5 pl-0.5">
             {node.tags?.map((tag) => (
               <span
@@ -349,16 +351,16 @@ export function OutlineRow({
                 #{tag}
               </span>
             ))}
-            {node.link?.url && (
+            {safeLinkUrl && (
               <a
-                href={node.link.url}
+                href={safeLinkUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={(e) => e.stopPropagation()}
                 className="inline-flex items-center gap-1 text-[12.5px] text-[var(--accent)] hover:underline break-all"
               >
                 <ExternalLink className="w-3 h-3 shrink-0" />
-                <span>{node.link.label?.trim() || node.link.url}</span>
+                <span>{node.link?.label?.trim() || safeLinkUrl}</span>
               </a>
             )}
           </div>

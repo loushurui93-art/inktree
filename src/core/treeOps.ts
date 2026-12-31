@@ -1,4 +1,4 @@
-import type { MindMapDocument, MindNode } from '../types/document';
+import type { MindMapDocument, MindNode, NodeImageRef } from '../types/document';
 
 let fallbackCounter = 0;
 
@@ -350,6 +350,22 @@ export function collectAssetHashes(root: MindNode): Set<string> {
   };
   walk(root);
   return hashes;
+}
+
+export function collectAssetRefs(root: MindNode): NodeImageRef[] {
+  const byHash = new Map<string, NodeImageRef>();
+  const walk = (node: MindNode) => {
+    if (node.images) {
+      for (const img of node.images) {
+        if (img.hash && !byHash.has(img.hash)) {
+          byHash.set(img.hash, img);
+        }
+      }
+    }
+    for (const child of node.children) walk(child);
+  };
+  walk(root);
+  return Array.from(byHash.values());
 }
 
 export function searchDocumentMatch(doc: MindMapDocument, query: string): boolean {

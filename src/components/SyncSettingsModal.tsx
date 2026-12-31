@@ -8,6 +8,7 @@ import { useAppStore } from '../store/useAppStore';
 export function SyncSettingsModal() {
   const open = useAppStore((s) => s.syncModalOpen);
   const currentConfig = useAppStore((s) => s.syncConfig);
+  const lastSyncTime = useAppStore((s) => s.lastSyncTime);
   const setSyncModalOpen = useAppStore((s) => s.setSyncModalOpen);
   const saveSyncConfigAndRun = useAppStore((s) => s.saveSyncConfigAndRun);
   const clearSyncConfig = useAppStore((s) => s.clearSyncConfig);
@@ -46,6 +47,15 @@ export function SyncSettingsModal() {
       setDavProxy(currentConfig.proxyUrl ?? '');
     }
   }, [open, currentConfig]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSyncModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, setSyncModalOpen]);
 
   if (!open) return null;
 
@@ -332,6 +342,11 @@ export function SyncSettingsModal() {
               >
                 清除凭据
               </button>
+            )}
+            {lastSyncTime && (
+              <span className="hidden sm:inline text-[11.5px] text-[var(--text-muted)] tabular-nums">
+                上次同步 {new Date(lastSyncTime).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
+              </span>
             )}
           </div>
           <button

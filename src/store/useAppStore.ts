@@ -12,6 +12,7 @@ import type {
 } from '../types/document';
 import type { SyncConfig, SyncConflict, SyncStatus } from '../types/sync';
 import {
+  collectAssetHashes,
   createDocument,
   deleteNode,
   findNode,
@@ -41,11 +42,13 @@ import {
   loadSyncConfig,
   loadThemeMode,
   markAssetSyncedRemote,
+  pruneUnusedAssets,
   putAsset,
   putDocument,
   putFolder,
   putFoldersBulk,
   putSyncMeta,
+  resetSyncMetaForNewRemote,
   saveFoldersSyncMeta,
   saveLastActiveDocId,
   saveSyncConfig,
@@ -73,12 +76,53 @@ interface HistoryStack {
 
 const MAX_HISTORY = 80;
 const DEBOUNCE_SYNC_MS = 3500;
+const DEBOUNCE_SAVE_MS = 250;
+const TEXT_UNDO_BURST_MS = 1200;
 const POLL_INTERVAL_MS = 45_000;
 
 let syncDebounceTimer: number | null = null;
 let pollTimer: number | null = null;
 let syncInFlight = false;
+let syncPendingRerun = false;
 let backoffMs = 0;
+
+// Grouped typing undo burst tracker
+let lastTextUndo: { docId: string; nodeId: string; timestamp: number } | null = null;
+
+// Pending debounced IDB saves keyed by docId so rapid typing doesn't hammer IndexedDB
+const pendingSaves = new Map<string, { timer: number; doc: MindMapDocument }>();
+
+async function flushPendingSaves(): Promise<void> {
+  if (pendingSaves.size === 0) return;
+  const entries = Array.from(pendingSaves.values());
+  pendingSaves.clear();
+  for (const entry of entries) {
+    window.clearTimeout(entry.timer);
+  }
+  await Promise.all(entries.map((entry) => markDocDirtyAndSave(entry.doc)));
+}
+
+function scheduleDebouncedDocSave(doc: MindMapDocument, onSaved?: () => void): void {
+  const existing = pendingSaves.get(doc.id);
+  if (existing) {
+    window.clearTimeout(existing.timer);
+  }
+  const timer = window.setTimeout(() => {
+    pendingSaves.delete(doc.id);
+    void markDocDirtyAndSave(doc).then(() => onSaved?.());
+  }, DEBOUNCE_SAVE_MS);
+  pendingSaves.set(doc.id, { timer, doc });
+}
+
+async function pruneOrphanAssets(docs: MindMapDocument[]): Promise<void> {
+  const referenced = new Set<string>();
+  for (const d of docs) {
+    for (const h of collectAssetHashes(d.root)) {
+      referenced.add(h);
+    }
+  }
+  await pruneUnusedAssets(referenced);
+}
 
 const dbSyncPort: SyncStorePort = {
   getAllDocuments,
@@ -235,7 +279,11 @@ async function markFoldersDirty(): Promise<void> {
 export const useAppStore = create<AppState>((set, get) => {
   const applyRootMutation = (
     mutator: (root: MindNode) => { root: MindNode; selectId?: string | null; editId?: string | null },
-    options?: { recordHistory?: boolean; syncTitleFromRoot?: boolean }
+    options?: {
+      recordHistory?: boolean;
+      syncTitleFromRoot?: boolean;
+      debounceSave?: boolean;
+    }
   ) => {
     const state = get();
     const doc = state.documents.find((d) => d.id === state.activeDocId);
@@ -267,11 +315,22 @@ export const useAppStore = create<AppState>((set, get) => {
       editingNodeId: result.editId !== undefined ? result.editId : s.editingNodeId,
     }));
 
-    void markDocDirtyAndSave(updatedDoc).then(() => {
+    const afterSave = () => {
       if (get().syncConfig.provider !== 'none') {
         scheduleDebouncedSync(() => get().triggerSyncNow(true));
       }
-    });
+    };
+
+    if (options?.debounceSave) {
+      scheduleDebouncedDocSave(updatedDoc, afterSave);
+    } else {
+      const pending = pendingSaves.get(updatedDoc.id);
+      if (pending) {
+        window.clearTimeout(pending.timer);
+        pendingSaves.delete(updatedDoc.id);
+      }
+      void markDocDirtyAndSave(updatedDoc).then(afterSave);
+    }
   };
 
   return {
@@ -376,9 +435,14 @@ export const useAppStore = create<AppState>((set, get) => {
           }
         });
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible' && get().syncConfig.provider !== 'none') {
+          if (document.visibilityState === 'hidden') {
+            void flushPendingSaves();
+          } else if (document.visibilityState === 'visible' && get().syncConfig.provider !== 'none') {
             void get().triggerSyncNow(true);
           }
+        });
+        window.addEventListener('pagehide', () => {
+          void flushPendingSaves();
         });
 
         // Initial silent background sync if configured
@@ -425,6 +489,8 @@ export const useAppStore = create<AppState>((set, get) => {
     dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
     selectDocument: (id) => {
+      void flushPendingSaves();
+      lastTextUndo = null;
       const doc = get().documents.find((d) => d.id === id);
       if (!doc) return;
       set({
@@ -464,15 +530,17 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     importDocument: async (doc) => {
+      const existingIds = new Set(get().documents.map((d) => d.id));
+      const safeId = !doc.id || existingIds.has(doc.id) ? generateId('doc') : doc.id;
       const cleanDoc: MindMapDocument = {
         ...doc,
-        id: doc.id || generateId('doc'),
+        id: safeId,
         updatedAt: Date.now(),
         deletedAt: null,
       };
       await markDocDirtyAndSave(cleanDoc);
       set((s) => ({
-        documents: [cleanDoc, ...s.documents.filter((d) => d.id !== cleanDoc.id)],
+        documents: [cleanDoc, ...s.documents],
         activeDocId: cleanDoc.id,
         selectedNodeId: cleanDoc.root.id,
         focusedNodeId: null,
@@ -577,10 +645,12 @@ export const useAppStore = create<AppState>((set, get) => {
       } else {
         await deleteSyncMeta(id);
       }
+      const remainingDocs = get().documents.filter((d) => d.id !== id);
       set((s) => ({
-        documents: s.documents.filter((d) => d.id !== id),
+        documents: remainingDocs,
         activeDocId: s.activeDocId === id ? null : s.activeDocId,
       }));
+      void pruneOrphanAssets(remainingDocs);
       get().pushToast('已永久删除', 'info');
       if (get().syncConfig.provider !== 'none') {
         scheduleDebouncedSync(() => get().triggerSyncNow(true));
@@ -656,12 +726,21 @@ export const useAppStore = create<AppState>((set, get) => {
 
     updateNodeText: (nodeId, text) => {
       const activeDoc = get().documents.find((d) => d.id === get().activeDocId);
-      const isRoot = activeDoc?.root.id === nodeId;
+      if (!activeDoc) return;
+      const isRoot = activeDoc.root.id === nodeId;
+      const now = Date.now();
+      const shouldRecordUndo =
+        !lastTextUndo ||
+        lastTextUndo.docId !== activeDoc.id ||
+        lastTextUndo.nodeId !== nodeId ||
+        now - lastTextUndo.timestamp > TEXT_UNDO_BURST_MS;
+      lastTextUndo = { docId: activeDoc.id, nodeId, timestamp: now };
+
       applyRootMutation(
         (root) => ({
           root: updateNode(root, nodeId, (node) => (node.text === text ? node : { ...node, text })),
         }),
-        { recordHistory: false, syncTitleFromRoot: isRoot }
+        { recordHistory: shouldRecordUndo, syncTitleFromRoot: isRoot, debounceSave: true }
       );
     },
 
@@ -779,9 +858,11 @@ export const useAppStore = create<AppState>((set, get) => {
           images: (node.images ?? []).filter((img) => img.hash !== hash),
         })),
       }));
+      void pruneOrphanAssets(get().documents);
     },
 
     undo: () => {
+      lastTextUndo = null;
       const state = get();
       const doc = state.documents.find((d) => d.id === state.activeDocId);
       if (!doc) return;
@@ -804,11 +885,17 @@ export const useAppStore = create<AppState>((set, get) => {
           },
         },
         selectedNodeId: findNode(prevRoot, s.selectedNodeId ?? '') ? s.selectedNodeId : prevRoot.id,
+        focusedNodeId: s.focusedNodeId && findNode(prevRoot, s.focusedNodeId) ? s.focusedNodeId : null,
       }));
-      void markDocDirtyAndSave(updatedDoc);
+      void markDocDirtyAndSave(updatedDoc).then(() => {
+        if (get().syncConfig.provider !== 'none') {
+          scheduleDebouncedSync(() => get().triggerSyncNow(true));
+        }
+      });
     },
 
     redo: () => {
+      lastTextUndo = null;
       const state = get();
       const doc = state.documents.find((d) => d.id === state.activeDocId);
       if (!doc) return;
@@ -830,8 +917,14 @@ export const useAppStore = create<AppState>((set, get) => {
             future: stack.future.slice(1),
           },
         },
+        selectedNodeId: findNode(nextRoot, s.selectedNodeId ?? '') ? s.selectedNodeId : nextRoot.id,
+        focusedNodeId: s.focusedNodeId && findNode(nextRoot, s.focusedNodeId) ? s.focusedNodeId : null,
       }));
-      void markDocDirtyAndSave(updatedDoc);
+      void markDocDirtyAndSave(updatedDoc).then(() => {
+        if (get().syncConfig.provider !== 'none') {
+          scheduleDebouncedSync(() => get().triggerSyncNow(true));
+        }
+      });
     },
 
     canUndo: () => {
@@ -845,6 +938,12 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     saveSyncConfigAndRun: async (config) => {
+      await flushPendingSaves();
+      const prevAdapter = createSyncAdapter(get().syncConfig);
+      const nextAdapter = createSyncAdapter(config);
+      if (nextAdapter && prevAdapter?.remoteKey !== nextAdapter.remoteKey) {
+        await resetSyncMetaForNewRemote(nextAdapter.remoteKey);
+      }
       await saveSyncConfig(config);
       backoffMs = 0;
       set({
@@ -881,11 +980,15 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ syncStatus: 'offline' });
         return;
       }
-      if (syncInFlight) return;
+      if (syncInFlight) {
+        syncPendingRerun = true;
+        return;
+      }
       syncInFlight = true;
       set({ syncStatus: 'syncing', syncError: null });
 
       try {
+        await flushPendingSaves();
         const adapter = createSyncAdapter(syncConfig);
         if (!adapter) {
           set({ syncStatus: 'unconfigured' });
@@ -895,10 +998,21 @@ export const useAppStore = create<AppState>((set, get) => {
         const [freshDocs, freshFolders] = await Promise.all([getAllDocuments(), getAllFolders()]);
 
         const activeId = get().activeDocId;
-        const stillExists = freshDocs.some((d) => d.id === activeId && d.deletedAt === null);
-        const nextActive = stillExists
-          ? activeId
-          : freshDocs.find((d) => d.deletedAt === null)?.id ?? null;
+        const activeDoc = freshDocs.find((d) => d.id === activeId && d.deletedAt === null) ?? null;
+        const fallbackDoc = freshDocs.find((d) => d.deletedAt === null) ?? null;
+        const nextActiveDoc = activeDoc ?? fallbackDoc;
+        const nextActive = nextActiveDoc?.id ?? null;
+
+        const prevSelected = get().selectedNodeId;
+        const prevFocused = get().focusedNodeId;
+        const nextSelected =
+          nextActiveDoc && prevSelected && findNode(nextActiveDoc.root, prevSelected)
+            ? prevSelected
+            : nextActiveDoc?.root.id ?? null;
+        const nextFocused =
+          nextActiveDoc && prevFocused && findNode(nextActiveDoc.root, prevFocused)
+            ? prevFocused
+            : null;
 
         if (res.rateLimitedRetryMs) {
           backoffMs = res.rateLimitedRetryMs;
@@ -906,6 +1020,8 @@ export const useAppStore = create<AppState>((set, get) => {
             documents: freshDocs,
             folders: freshFolders,
             activeDocId: nextActive,
+            selectedNodeId: nextSelected,
+            focusedNodeId: nextFocused,
             syncStatus: 'error',
             syncError: '触发云端请求频率限制，已自动放慢轮询',
           });
@@ -913,19 +1029,24 @@ export const useAppStore = create<AppState>((set, get) => {
         }
 
         backoffMs = 0;
+        const partialError = res.errors.length > 0 ? res.errors[0] : null;
         set({
           documents: freshDocs,
           folders: freshFolders,
           activeDocId: nextActive,
+          selectedNodeId: nextSelected,
+          focusedNodeId: nextFocused,
           conflicts: res.conflicts,
           lastSyncTime: Date.now(),
-          syncStatus: res.conflicts.length > 0 ? 'conflict' : 'synced',
-          syncError: null,
+          syncStatus: res.conflicts.length > 0 ? 'conflict' : partialError ? 'error' : 'synced',
+          syncError: partialError,
         });
 
         if (!silent) {
           if (res.conflicts.length > 0) {
             get().pushToast(`发现 ${res.conflicts.length} 处同步冲突，请选择保留版本`, 'info');
+          } else if (partialError) {
+            get().pushToast(`部分导图同步异常：${partialError}`, 'error');
           } else {
             get().pushToast('云端同步完成', 'success');
           }
@@ -938,6 +1059,10 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       } finally {
         syncInFlight = false;
+        if (syncPendingRerun) {
+          syncPendingRerun = false;
+          scheduleDebouncedSync(() => get().triggerSyncNow(true));
+        }
       }
     },
 

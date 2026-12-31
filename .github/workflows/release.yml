@@ -70,11 +70,14 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK 27
-        run: sdkmanager "ndk;27.2.12479018"
+      - name: Install Android NDK 27 & accept licenses
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;27.2.12479018" "build-tools;34.0.0" "platforms;android-34"
 
       - name: Setup Rust stable (Android ARM64)
         uses: dtolnay/rust-toolchain@stable
