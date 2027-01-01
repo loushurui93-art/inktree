@@ -37,6 +37,214 @@ function extFromMime(mimeType?: string): string {
   return 'webp';
 }
 
+export interface GithubRepoOption {
+  owner: string;
+  name: string;
+  fullName: string;
+  isPrivate: boolean;
+  defaultBranch: string;
+  canPush: boolean;
+  isEmpty: boolean;
+}
+
+export function parseGithubRepoInput(raw: string): { owner?: string; repo?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+
+  // SSH format: git@github.com:owner/repo.git
+  const sshMatch = trimmed.match(/^git@[^:]+:([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+  if (sshMatch) {
+    return { owner: sshMatch[1].trim(), repo: sshMatch[2].trim() };
+  }
+
+  // Full URL: https://github.com/owner/repo(/tree/main|...)
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const parts = u.pathname.split('/').filter(Boolean);
+      if (parts.length >= 2) {
+        return {
+          owner: parts[0],
+          repo: parts[1].replace(/\.git$/i, ''),
+        };
+      }
+      if (parts.length === 1) return { owner: parts[0] };
+    } catch {
+      // fall through
+    }
+  }
+
+  // Shorthand owner/repo
+  const slashMatch = trimmed.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/);
+  if (slashMatch) {
+    return { owner: slashMatch[1], repo: slashMatch[2] };
+  }
+
+  return { repo: trimmed.replace(/\.git$/i, '') };
+}
+
+function githubApiHeaders(token: string, extra?: Record<string, string>): Record<string, string> {
+  return {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token.trim()}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    ...extra,
+  };
+}
+
+interface RawGithubRepo {
+  name: string;
+  full_name: string;
+  private: boolean;
+  default_branch?: string;
+  size?: number;
+  owner?: { login?: string };
+  permissions?: { push?: boolean };
+}
+
+function toRepoOption(item: RawGithubRepo): GithubRepoOption {
+  const owner = item.owner?.login || item.full_name.split('/')[0] || '';
+  return {
+    owner,
+    name: item.name,
+    fullName: item.full_name,
+    isPrivate: Boolean(item.private),
+    defaultBranch: item.default_branch || 'main',
+    canPush: item.permissions ? Boolean(item.permissions.push) : true,
+    isEmpty: item.size === 0,
+  };
+}
+
+export async function inspectGithubToken(
+  token: string,
+  apiBaseUrl?: string
+): Promise<{ ok: boolean; username?: string; repos: GithubRepoOption[]; message: string }> {
+  const cleanToken = token.trim();
+  if (!cleanToken) {
+    return { ok: false, repos: [], message: '请先粘贴 GitHub 访问令牌（Token）' };
+  }
+  const apiBase = (apiBaseUrl?.trim() || 'https://api.github.com').replace(/\/+$/, '');
+  const headers = githubApiHeaders(cleanToken);
+
+  try {
+    let username: string | undefined;
+    const userRes = await getHttpClient().request({
+      url: `${apiBase}/user`,
+      method: 'GET',
+      headers,
+    });
+    if (userRes.status === 401) {
+      return { ok: false, repos: [], message: 'Token 无效或已过期，请重新生成' };
+    }
+    if (userRes.status === 200) {
+      const userData = JSON.parse(await userRes.text()) as { login?: string };
+      username = userData.login;
+    }
+
+    const reposRes = await getHttpClient().request({
+      url: `${apiBase}/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator`,
+      method: 'GET',
+      headers,
+    });
+    if (reposRes.status === 401) {
+      return { ok: false, repos: [], message: 'Token 无效或已过期，请重新生成' };
+    }
+
+    let repos: GithubRepoOption[] = [];
+    if (reposRes.status === 200) {
+      const rawList = JSON.parse(await reposRes.text()) as RawGithubRepo[];
+      if (Array.isArray(rawList)) {
+        repos = rawList.map(toRepoOption).filter((r) => r.canPush);
+        repos.sort((a, b) => {
+          const score = (r: GithubRepoOption) =>
+            (r.name.toLowerCase().includes('inktree') ? 4 : 0) + (r.isPrivate ? 2 : 0);
+          return score(b) - score(a);
+        });
+      }
+    }
+
+    if (!username && repos.length > 0) {
+      username = repos[0].owner;
+    }
+
+    if (repos.length > 0) {
+      return {
+        ok: true,
+        username,
+        repos,
+        message: `识别成功：已找到 ${repos.length} 个可写入仓库`,
+      };
+    }
+
+    if (username) {
+      return {
+        ok: true,
+        username,
+        repos: [],
+        message: `已识别账号 ${username}，但该 Token 暂未授权任何可写入仓库`,
+      };
+    }
+
+    return {
+      ok: false,
+      repos: [],
+      message: 'Token 权限不足，请确认勾选了目标仓库的 Contents 读写权限',
+    };
+  } catch (err) {
+    return { ok: false, repos: [], message: err instanceof Error ? err.message : '自动识别失败' };
+  }
+}
+
+export async function createGithubSyncRepo(
+  token: string,
+  repoName = 'inktree-data',
+  apiBaseUrl?: string
+): Promise<{ ok: boolean; repo?: GithubRepoOption; message: string }> {
+  const cleanToken = token.trim();
+  const cleanName = repoName.trim() || 'inktree-data';
+  if (!cleanToken) {
+    return { ok: false, message: '请先填写访问令牌（Token）' };
+  }
+  const apiBase = (apiBaseUrl?.trim() || 'https://api.github.com').replace(/\/+$/, '');
+  try {
+    const res = await getHttpClient().request({
+      url: `${apiBase}/user/repos`,
+      method: 'POST',
+      headers: githubApiHeaders(cleanToken, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        name: cleanName,
+        private: true,
+        auto_init: true,
+        description: '墨纲 InkTree 思维导图私有同步仓库',
+      }),
+    });
+    if (res.status === 201) {
+      const created = JSON.parse(await res.text()) as RawGithubRepo;
+      return {
+        ok: true,
+        repo: toRepoOption(created),
+        message: `已自动创建私有仓库 ${created.full_name}`,
+      };
+    }
+    if (res.status === 401) {
+      return { ok: false, message: 'Token 无效或已过期' };
+    }
+    if (res.status === 403 || res.status === 404) {
+      return {
+        ok: false,
+        message: '当前 Token 无自动建库权限（单仓库 Fine-grained PAT 属正常情况），请点上方「去建私有库」手动创建',
+      };
+    }
+    const errText = await res.text();
+    if (res.status === 422 && errText.toLowerCase().includes('already exists')) {
+      return { ok: false, message: `仓库 ${cleanName} 已存在，请直接选择或填写` };
+    }
+    return { ok: false, message: `创建仓库失败（HTTP ${res.status}）` };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : '创建仓库失败' };
+  }
+}
+
 export class GithubSyncAdapter implements SyncAdapter {
   public readonly remoteKey: string;
   private readonly cfg: GithubSyncConfig;
@@ -93,10 +301,15 @@ export class GithubSyncAdapter implements SyncAdapter {
     }
   }
 
-  async testConnection(): Promise<{ ok: boolean; message: string }> {
+  async testConnection(): Promise<{
+    ok: boolean;
+    message: string;
+    defaultBranch?: string;
+    isEmptyRepo?: boolean;
+  }> {
     try {
       if (!this.cfg.owner || !this.cfg.repo || !this.cfg.token) {
-        return { ok: false, message: '请完整填写用户名、仓库名和访问令牌（Token）' };
+        return { ok: false, message: '请先填入访问令牌并选择（或粘贴）目标仓库' };
       }
       const res = await getHttpClient().request({
         url: `${this.apiBase}/repos/${encodeURIComponent(this.cfg.owner)}/${encodeURIComponent(
@@ -109,6 +322,8 @@ export class GithubSyncAdapter implements SyncAdapter {
         const data = JSON.parse(await res.text()) as {
           full_name?: string;
           private?: boolean;
+          default_branch?: string;
+          size?: number;
           permissions?: { push?: boolean };
         };
         if (data.permissions && data.permissions.push === false) {
@@ -117,9 +332,15 @@ export class GithubSyncAdapter implements SyncAdapter {
             message: `已找到仓库 ${data.full_name}，但当前 Token 没有写入权限`,
           };
         }
+        const isEmptyRepo = data.size === 0;
+        const kindLabel = data.private ? '私有仓库' : '公开仓库';
         return {
           ok: true,
-          message: `连接成功：${data.full_name}（${data.private ? '私有仓库' : '公开仓库'}）`,
+          defaultBranch: data.default_branch || 'main',
+          isEmptyRepo,
+          message: isEmptyRepo
+            ? `连接成功：${data.full_name}（${kindLabel}，空仓库，首次同步将自动初始化）`
+            : `连接成功：${data.full_name}（${kindLabel}）`,
         };
       }
       if (res.status === 404) {
@@ -139,6 +360,10 @@ export class GithubSyncAdapter implements SyncAdapter {
       headers: this.headers(),
     });
     if (res.status === 404) return [];
+    if (res.status === 409) {
+      const txt = await res.text();
+      if (txt.toLowerCase().includes('empty')) return [];
+    }
     this.handleCommonErrors(res);
     if (res.status !== 200) {
       throw new Error(`拉取云端导图列表失败（HTTP ${res.status}）`);
@@ -166,6 +391,10 @@ export class GithubSyncAdapter implements SyncAdapter {
       headers: this.headers(),
     });
     if (res.status === 404) return null;
+    if (res.status === 409) {
+      const txt = await res.text();
+      if (txt.toLowerCase().includes('empty')) return null;
+    }
     this.handleCommonErrors(res);
     if (res.status !== 200) {
       throw new Error(`读取云端文件失败（HTTP ${res.status}）`);

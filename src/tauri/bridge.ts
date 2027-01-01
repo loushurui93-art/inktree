@@ -1,5 +1,6 @@
 import type { SyncConfig } from '../types/sync';
 import { SyncNetworkError } from '../types/sync';
+import { sanitizeSafeUrl } from '../core/urlSafety';
 import { setHttpClient, type HttpRequest, type HttpResponse } from '../sync/httpClient';
 
 const STORE_FILENAME = 'inktree-credentials.json';
@@ -56,6 +57,21 @@ export async function initTauriBridge(): Promise<void> {
       }
     },
   });
+}
+
+export async function openExternalUrl(rawUrl: string): Promise<void> {
+  const safeUrl = sanitizeSafeUrl(rawUrl);
+  if (!safeUrl) return;
+  if (isTauriRuntime()) {
+    try {
+      const { openUrl } = await import('@tauri-apps/plugin-opener');
+      await openUrl(safeUrl);
+      return;
+    } catch {
+      // Fallback to browser open if opener fails
+    }
+  }
+  window.open(safeUrl, '_blank', 'noopener,noreferrer');
 }
 
 export async function loadNativeSyncConfig(): Promise<SyncConfig | null> {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { GithubSyncAdapter } from '../sync/githubAdapter';
+import { GithubSyncAdapter, inspectGithubToken, parseGithubRepoInput } from '../sync/githubAdapter';
 import { WebDavSyncAdapter } from '../sync/webdavAdapter';
 import { getHttpClient, setHttpClient, type HttpRequest, type HttpResponse } from '../sync/httpClient';
 import { SyncConflictError } from '../types/sync';
@@ -119,5 +119,87 @@ describe('sync adapters', () => {
     await expect(adapter.writeMap('doc1', '{}', 'old-etag')).rejects.toBeInstanceOf(
       SyncConflictError
     );
+  });
+
+  it('parseGithubRepoInput handles HTTPS URL, SSH URL, owner/repo, and bare repo name', () => {
+    expect(parseGithubRepoInput('https://github.com/alice/inktree-data')).toEqual({
+      owner: 'alice',
+      repo: 'inktree-data',
+    });
+    expect(parseGithubRepoInput('https://github.com/alice/inktree-data.git/tree/main')).toEqual({
+      owner: 'alice',
+      repo: 'inktree-data',
+    });
+    expect(parseGithubRepoInput('git@github.com:alice/inktree-data.git')).toEqual({
+      owner: 'alice',
+      repo: 'inktree-data',
+    });
+    expect(parseGithubRepoInput('alice/inktree-data')).toEqual({
+      owner: 'alice',
+      repo: 'inktree-data',
+    });
+    expect(parseGithubRepoInput('inktree-data')).toEqual({
+      repo: 'inktree-data',
+    });
+  });
+
+  it('inspectGithubToken discovers single-repo Fine-grained PAT even when /user returns 403', async () => {
+    setHttpClient({
+      async request(req: HttpRequest) {
+        if (req.url.endsWith('/user')) return mockResp(403, '{"message":"Resource not accessible"}');
+        if (req.url.includes('/user/repos')) {
+          return mockResp(
+            200,
+            JSON.stringify([
+              {
+                name: 'other-repo',
+                full_name: 'alice/other-repo',
+                private: false,
+                default_branch: 'master',
+                size: 100,
+                owner: { login: 'alice' },
+                permissions: { push: true },
+              },
+              {
+                name: 'inktree-data',
+                full_name: 'alice/inktree-data',
+                private: true,
+                default_branch: 'main',
+                size: 0,
+                owner: { login: 'alice' },
+                permissions: { push: true },
+              },
+            ])
+          );
+        }
+        return mockResp(404);
+      },
+    });
+
+    const res = await inspectGithubToken('github_pat_test');
+    expect(res.ok).toBe(true);
+    expect(res.username).toBe('alice');
+    expect(res.repos[0].fullName).toBe('alice/inktree-data');
+    expect(res.repos[0].isEmpty).toBe(true);
+  });
+
+  it('GithubSyncAdapter treats 409 empty repository as empty map list without throwing', async () => {
+    setHttpClient({
+      async request() {
+        return mockResp(409, JSON.stringify({ message: 'Git Repository is empty.' }));
+      },
+    });
+
+    const adapter = new GithubSyncAdapter({
+      provider: 'github',
+      owner: 'alice',
+      repo: 'inktree-data',
+      branch: 'main',
+      token: 'ghp_test',
+      basePath: 'inktree',
+    });
+
+    expect(await adapter.listMaps()).toEqual([]);
+    expect(await adapter.readFolders()).toBeNull();
   });
 });
