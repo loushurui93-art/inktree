@@ -15,6 +15,7 @@ import {
   ImageUp,
   Loader2,
   Lock,
+  LogIn,
   Plus,
   QrCode,
   Sparkles,
@@ -29,6 +30,11 @@ import {
   parseGithubRepoInput,
   type GithubRepoOption,
 } from '../sync/githubAdapter';
+import {
+  autoProvisionGithubSyncRepo,
+  pollGithubDeviceToken,
+  requestGithubDeviceCode,
+} from '../sync/githubDeviceAuth';
 import {
   decodeSyncConfigCode,
   encodeSyncConfigCode,
@@ -47,6 +53,53 @@ const NUTSTORE_SECURITY_URL = 'https://www.jianguoyun.com/d/admin#options';
 
 type ModalMode = 'setup' | 'transfer';
 type TransferTab = 'export' | 'import';
+
+type DeviceFlowState =
+  | { stage: 'idle' }
+  | { stage: 'requesting' }
+  | {
+      stage: 'waiting';
+      deviceCode: string;
+      userCode: string;
+      verificationUri: string;
+      expiresAt: number;
+      intervalSec: number;
+    }
+  | { stage: 'provisioning' };
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to legacy textarea fallback
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function formatCountdown(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
 
 export function SyncSettingsModal() {
   const open = useAppStore((s) => s.syncModalOpen);
@@ -73,6 +126,16 @@ export function SyncSettingsModal() {
   const [creatingRepo, setCreatingRepo] = useState(false);
   const [showGhGuide, setShowGhGuide] = useState(true);
   const [showGhAdvanced, setShowGhAdvanced] = useState(false);
+  const [showManualGithub, setShowManualGithub] = useState(() => !isTauriRuntime());
+
+  // GitHub OAuth Device Flow state
+  const [deviceFlow, setDeviceFlow] = useState<DeviceFlowState>({ stage: 'idle' });
+  const [remainingSec, setRemainingSec] = useState(0);
+  const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [copiedDeviceKey, setCopiedDeviceKey] = useState<'code' | 'url' | null>(null);
+  const deviceSessionRef = useRef(0);
+  const pollTimeoutRef = useRef<number | null>(null);
+  const countdownIntervalRef = useRef<number | null>(null);
 
   // WebDAV state
   const [davUrl, setDavUrl] = useState(NUTSTORE_DEFAULT_URL);
@@ -114,14 +177,36 @@ export function SyncSettingsModal() {
     setCameraActive(false);
   }, []);
 
+  const clearDeviceTimers = useCallback(() => {
+    if (pollTimeoutRef.current !== null) {
+      window.clearTimeout(pollTimeoutRef.current);
+      pollTimeoutRef.current = null;
+    }
+    if (countdownIntervalRef.current !== null) {
+      window.clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = null;
+    }
+  }, []);
+
+  const cancelDeviceFlow = useCallback(() => {
+    deviceSessionRef.current += 1;
+    clearDeviceTimers();
+    setDeviceFlow({ stage: 'idle' });
+    setRemainingSec(0);
+  }, [clearDeviceTimers]);
+
   useEffect(() => {
     if (!open) {
       stopCamera();
+      cancelDeviceFlow();
       return;
     }
+    cancelDeviceFlow();
     setMode('setup');
     setTestResult(null);
     setTransferError(null);
+    setDeviceError(null);
+    setCopiedDeviceKey(null);
     setGhRepos([]);
 
     const unconfigured = currentConfig.provider === 'none';
@@ -129,6 +214,7 @@ export function SyncSettingsModal() {
     setShowDavGuide(unconfigured);
     setShowGhAdvanced(false);
     setShowDavAdvanced(false);
+    setShowManualGithub(!isNative || currentConfig.provider === 'github');
 
     if (currentConfig.provider === 'github') {
       setTab('github');
@@ -154,23 +240,27 @@ export function SyncSettingsModal() {
     } else {
       setDavUrl(NUTSTORE_DEFAULT_URL);
     }
-  }, [open, currentConfig, isNative, stopCamera]);
+  }, [open, currentConfig, isNative, stopCamera, cancelDeviceFlow]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         stopCamera();
+        cancelDeviceFlow();
         setSyncModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, setSyncModalOpen, stopCamera]);
+  }, [open, setSyncModalOpen, stopCamera, cancelDeviceFlow]);
 
   useEffect(() => {
-    return () => stopCamera();
-  }, [stopCamera]);
+    return () => {
+      stopCamera();
+      cancelDeviceFlow();
+    };
+  }, [stopCamera, cancelDeviceFlow]);
 
   const buildConfig = useCallback((): SyncConfig => {
     if (tab === 'github') {
@@ -413,13 +503,119 @@ export function SyncSettingsModal() {
 
   const handleCopyCode = async () => {
     if (!exportedCode) return;
-    try {
-      await navigator.clipboard.writeText(exportedCode);
+    const ok = await copyTextToClipboard(exportedCode);
+    if (ok) {
       setCopiedCode(true);
       pushToast('已复制配置码', 'success');
       window.setTimeout(() => setCopiedCode(false), 1800);
-    } catch {
+    } else {
       pushToast('复制失败，请手动选中复制', 'error');
+    }
+  };
+
+  const handleCopyWithToast = async (text: string, label = '链接') => {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      pushToast(`已复制${label}`, 'success');
+    } else {
+      pushToast('复制失败，请手动复制', 'error');
+    }
+    return ok;
+  };
+
+  const handleStartDeviceFlow = async () => {
+    cancelDeviceFlow();
+    const sessionId = ++deviceSessionRef.current;
+    setDeviceFlow({ stage: 'requesting' });
+    setDeviceError(null);
+    setTestResult(null);
+
+    try {
+      const res = await requestGithubDeviceCode();
+      if (sessionId !== deviceSessionRef.current) return;
+
+      const expiresAt = Date.now() + res.expiresIn * 1000;
+      setRemainingSec(Math.ceil((expiresAt - Date.now()) / 1000));
+      setDeviceFlow({
+        stage: 'waiting',
+        deviceCode: res.deviceCode,
+        userCode: res.userCode,
+        verificationUri: res.verificationUri,
+        expiresAt,
+        intervalSec: res.interval,
+      });
+
+      countdownIntervalRef.current = window.setInterval(() => {
+        if (sessionId !== deviceSessionRef.current) return;
+        const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+        setRemainingSec(left);
+      }, 1000);
+
+      const pollOnce = async (delaySec: number) => {
+        if (sessionId !== deviceSessionRef.current) return;
+        if (Date.now() >= expiresAt) {
+          cancelDeviceFlow();
+          setDeviceError('授权码已过期，请重新点击获取');
+          return;
+        }
+
+        const poll = await pollGithubDeviceToken(res.deviceCode);
+        if (sessionId !== deviceSessionRef.current) return;
+
+        if (poll.status === 'pending') {
+          const nextDelay = poll.interval
+            ? Math.max(delaySec + 5, poll.interval)
+            : delaySec;
+          pollTimeoutRef.current = window.setTimeout(() => {
+            void pollOnce(nextDelay);
+          }, nextDelay * 1000);
+          return;
+        }
+
+        if (poll.status === 'expired' || poll.status === 'denied' || poll.status === 'error') {
+          cancelDeviceFlow();
+          setDeviceError(poll.message);
+          return;
+        }
+
+        // Authorized: stop timers and auto-provision + bind repository
+        clearDeviceTimers();
+        setDeviceFlow({ stage: 'provisioning' });
+        const targetBasePath = basePath.trim() || 'inktree';
+        const prov = await autoProvisionGithubSyncRepo(
+          poll.accessToken,
+          'inktree-data',
+          targetBasePath
+        );
+        if (sessionId !== deviceSessionRef.current) return;
+
+        if (prov.ok && prov.config) {
+          setToken(prov.config.token);
+          setOwner(prov.config.owner);
+          setRepo(prov.config.repo);
+          setRepoInput(`${prov.config.owner}/${prov.config.repo}`);
+          setBranch(prov.config.branch || 'main');
+          setBasePath(prov.config.basePath || 'inktree');
+          setDeviceFlow({ stage: 'idle' });
+          setRemainingSec(0);
+          pushToast(prov.message, 'success');
+          await saveSyncConfigAndRun(prov.config);
+        } else {
+          setToken(poll.accessToken);
+          setDeviceFlow({ stage: 'idle' });
+          setRemainingSec(0);
+          setShowManualGithub(true);
+          setTestResult({ ok: false, message: prov.message });
+        }
+      };
+
+      pollTimeoutRef.current = window.setTimeout(() => {
+        void pollOnce(res.interval);
+      }, res.interval * 1000);
+    } catch (err) {
+      if (sessionId !== deviceSessionRef.current) return;
+      cancelDeviceFlow();
+      setDeviceError(err instanceof Error ? err.message : '无法发起 GitHub 一键授权');
     }
   };
 
@@ -432,6 +628,7 @@ export function SyncSettingsModal() {
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 sm:p-4"
       onClick={() => {
         stopCamera();
+        cancelDeviceFlow();
         setSyncModalOpen(false);
       }}
       role="dialog"
@@ -470,6 +667,7 @@ export function SyncSettingsModal() {
               <button
                 type="button"
                 onClick={() => {
+                  cancelDeviceFlow();
                   setTransferError(null);
                   setTransferTab(currentConfig.provider === 'none' && !token && !davPass ? 'import' : 'export');
                   setMode('transfer');
@@ -484,6 +682,7 @@ export function SyncSettingsModal() {
               type="button"
               onClick={() => {
                 stopCamera();
+                cancelDeviceFlow();
                 setSyncModalOpen(false);
               }}
               className="p-1.5 rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
@@ -680,6 +879,7 @@ export function SyncSettingsModal() {
                 <button
                   type="button"
                   onClick={() => {
+                    cancelDeviceFlow();
                     setTab('webdav');
                     setTestResult(null);
                     if (!davUrl.trim()) setDavUrl(NUTSTORE_DEFAULT_URL);
@@ -696,43 +896,189 @@ export function SyncSettingsModal() {
 
               {tab === 'github' ? (
                 <div className="space-y-3.5">
-                  {/* Collapsible 2-step guide */}
-                  <div className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] overflow-hidden">
+                  {isNative ? (
+                    <div className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] p-3.5 space-y-3">
+                      {deviceFlow.stage === 'idle' || deviceFlow.stage === 'requesting' ? (
+                        <>
+                          <div className="space-y-1">
+                            <p className="text-[13px] font-semibold text-[var(--text-primary)]">
+                              一键登录 GitHub（自动建私有库并绑定）
+                            </p>
+                            <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                              无需手动建库和勾选权限，授权后自动创建并绑定私有仓库 inktree-data。
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={deviceFlow.stage === 'requesting'}
+                            onClick={() => void handleStartDeviceFlow()}
+                            className="w-full inline-flex items-center justify-center gap-1.5 h-9 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-[13px] font-medium ink-transition cursor-pointer"
+                          >
+                            {deviceFlow.stage === 'requesting' ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <LogIn className="w-4 h-4" />
+                            )}
+                            {deviceFlow.stage === 'requesting'
+                              ? '正在获取授权码…'
+                              : '一键登录 GitHub 自动建库'}
+                          </button>
+                        </>
+                      ) : deviceFlow.stage === 'waiting' ? (
+                        <div className="space-y-3">
+                          <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                            请在任意浏览器（如 Edge）打开授权页，输入下方 8 位验证码并点 Authorize：
+                          </p>
+                          <div className="flex items-center justify-center py-2.5 px-4 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] font-mono text-[22px] font-bold tracking-[0.18em] select-all text-[var(--text-primary)]">
+                            {deviceFlow.userCode}
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void handleCopyWithToast(deviceFlow.userCode, '验证码').then((ok) => {
+                                  if (ok) {
+                                    setCopiedDeviceKey('code');
+                                    window.setTimeout(() => setCopiedDeviceKey((k) => (k === 'code' ? null : k)), 1800);
+                                  }
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:border-[var(--accent)] ink-transition cursor-pointer"
+                            >
+                              {copiedDeviceKey === 'code' ? (
+                                <Check className="w-3.5 h-3.5 text-[var(--accent)]" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              {copiedDeviceKey === 'code' ? '已复制' : '复制验证码'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void handleCopyWithToast(deviceFlow.verificationUri, '授权链接').then((ok) => {
+                                  if (ok) {
+                                    setCopiedDeviceKey('url');
+                                    window.setTimeout(() => setCopiedDeviceKey((k) => (k === 'url' ? null : k)), 1800);
+                                  }
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:border-[var(--accent)] ink-transition cursor-pointer"
+                            >
+                              {copiedDeviceKey === 'url' ? (
+                                <Check className="w-3.5 h-3.5 text-[var(--accent)]" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              {copiedDeviceKey === 'url' ? '已复制' : '复制授权链接'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void copyTextToClipboard(deviceFlow.userCode).then((ok) => {
+                                  if (ok) {
+                                    pushToast(
+                                      `已复制验证码 ${deviceFlow.userCode}，请在浏览器粘贴确认`,
+                                      'success'
+                                    );
+                                  }
+                                  void openExternalUrl(deviceFlow.verificationUri);
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium ink-transition cursor-pointer"
+                            >
+                              打开授权页
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-0.5 text-[12px] text-[var(--text-muted)]">
+                            <span className="inline-flex items-center gap-1.5 tabular-nums">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                              等待你在浏览器中完成授权（剩余 {formatCountdown(remainingSec)}）…
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                cancelDeviceFlow();
+                                setDeviceError(null);
+                              }}
+                              className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline underline-offset-2 shrink-0 cursor-pointer"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 py-2 text-[12.5px] font-medium text-[var(--accent)]">
+                          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                          <span>
+                            授权成功！正在自动检查/新建私有仓库 inktree-data 并开始同步…
+                          </span>
+                        </div>
+                      )}
+
+                      {deviceError && (
+                        <div className="flex items-start gap-2 p-2.5 rounded-lg border bg-[var(--semantic-danger-bg)] border-[var(--semantic-danger)] text-[var(--semantic-danger)] text-[12px]">
+                          <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>{deviceError}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] px-3.5 py-2.5 text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                      桌面/安卓客户端支持一键授权自动建库；网页版 / iPhone PWA 推荐点右上角「扫码同步配置」2 秒导入，或使用下方令牌手动绑定。
+                    </div>
+                  )}
+
+                  {isNative && (
                     <button
                       type="button"
-                      onClick={() => setShowGhGuide(!showGhGuide)}
-                      className="w-full flex items-center justify-between px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      onClick={() => setShowManualGithub((prev) => !prev)}
+                      className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
-                      <span>新手 2 步绑定指南（约 1 分钟）</span>
-                      {showGhGuide ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                      {showManualGithub ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                      <span>或使用手动令牌绑定（仅授权单个私有仓库）</span>
                     </button>
-                    {showGhGuide && (
-                      <div className="px-3.5 pb-3 pt-1 space-y-2 border-t border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span>1. 新建私有库（建议勾上 README）</span>
-                          <button
-                            type="button"
-                            onClick={() => void openExternalUrl(GH_NEW_REPO_URL)}
-                            className="inline-flex items-center gap-1 text-[var(--accent)] font-medium hover:underline shrink-0 cursor-pointer"
-                          >
-                            去建私有库
-                            <ExternalLink className="w-3 h-3" />
-                          </button>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span>2. 生成令牌（仅勾 Contents 读写）</span>
-                          <button
-                            type="button"
-                            onClick={() => void openExternalUrl(GH_NEW_PAT_URL)}
-                            className="inline-flex items-center gap-1 text-[var(--accent)] font-medium hover:underline shrink-0 cursor-pointer"
-                          >
-                            去生成令牌
-                            <ExternalLink className="w-3 h-3" />
-                          </button>
-                        </div>
+                  )}
+
+                  {(!isNative || showManualGithub) && (
+                    <div className="space-y-3.5">
+                      {/* Collapsible 2-step guide */}
+                      <div className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setShowGhGuide(!showGhGuide)}
+                          className="w-full flex items-center justify-between px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <span>新手 2 步绑定指南（约 1 分钟）</span>
+                          {showGhGuide ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        </button>
+                        {showGhGuide && (
+                          <div className="px-3.5 pb-3 pt-1.5 space-y-2.5 border-t border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span>1. 新建私有库（建议勾上 README）</span>
+                              <ExternalLinkActions
+                                url={GH_NEW_REPO_URL}
+                                label="去建私有库"
+                                onCopied={() => pushToast('已复制建库链接', 'success')}
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="leading-relaxed">
+                                2. 生成令牌（Permissions 点 + Add permissions → 勾选 Contents → 改为 Read and write）
+                              </span>
+                              <ExternalLinkActions
+                                url={GH_NEW_PAT_URL}
+                                label="去生成令牌"
+                                onCopied={() => pushToast('已复制令牌链接', 'success')}
+                              />
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
 
                   {/* Step 1: Token + Auto-detect */}
                   <Field label="第一步：粘贴访问令牌（Token）">
@@ -873,6 +1219,8 @@ export function SyncSettingsModal() {
                       </div>
                     )}
                   </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3.5">
@@ -888,16 +1236,13 @@ export function SyncSettingsModal() {
                     </button>
                     {showDavGuide && (
                       <div className="px-3.5 pb-3 pt-1 space-y-1.5 border-t border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <span>1. 进入「安全选项 → 第三方应用管理」添加 InkTree</span>
-                          <button
-                            type="button"
-                            onClick={() => void openExternalUrl(NUTSTORE_SECURITY_URL)}
-                            className="inline-flex items-center gap-1 text-[var(--accent)] font-medium hover:underline shrink-0 cursor-pointer"
-                          >
-                            去坚果云
-                            <ExternalLink className="w-3 h-3" />
-                          </button>
+                          <ExternalLinkActions
+                            url={NUTSTORE_SECURITY_URL}
+                            label="去坚果云"
+                            onCopied={() => pushToast('已复制坚果云链接', 'success')}
+                          />
                         </div>
                         <p>2. 复制生成的应用密码（注意不是你的登录密码）填入下方即可。</p>
                       </div>
@@ -1032,7 +1377,10 @@ export function SyncSettingsModal() {
               {currentConfig.provider !== 'none' && (
                 <button
                   type="button"
-                  onClick={() => void clearSyncConfig()}
+                  onClick={() => {
+                    cancelDeviceFlow();
+                    void clearSyncConfig();
+                  }}
                   className="h-8 px-2.5 rounded-lg text-[12.5px] text-[var(--semantic-danger)] hover:bg-[var(--semantic-danger-bg)] ink-transition cursor-pointer"
                 >
                   清除凭据
@@ -1071,5 +1419,54 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       <span className="text-[12px] font-medium text-[var(--text-secondary)]">{label}</span>
       {children}
     </label>
+  );
+}
+
+function ExternalLinkActions({
+  url,
+  label,
+  copyLabel = '复制链接',
+  onCopied,
+}: {
+  url: string;
+  label: string;
+  copyLabel?: string;
+  onCopied?: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      setCopied(true);
+      onCopied?.();
+      window.setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-1.5 shrink-0">
+      <button
+        type="button"
+        onClick={() => void openExternalUrl(url)}
+        className="inline-flex items-center gap-1 text-[var(--accent)] font-medium hover:underline cursor-pointer"
+      >
+        {label}
+        <ExternalLink className="w-3 h-3" />
+      </button>
+      <button
+        type="button"
+        onClick={() => void handleCopy()}
+        title="复制链接到其他浏览器打开"
+        className="inline-flex items-center gap-1 h-6 px-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] hover:border-[var(--accent)] ink-transition cursor-pointer"
+      >
+        {copied ? (
+          <Check className="w-3 h-3 text-[var(--accent)]" />
+        ) : (
+          <Copy className="w-3 h-3" />
+        )}
+        {copied ? '已复制' : copyLabel}
+      </button>
+    </div>
   );
 }

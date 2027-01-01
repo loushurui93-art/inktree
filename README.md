@@ -19,13 +19,16 @@
 
 ## BYOC 云端绑定指引
 
-### 方式一：GitHub 私有仓库（全端含 iPhone PWA 原生直连）
+### 方式一：GitHub 私有仓库（推荐，全端含 iPhone PWA 原生直连）
 
-1. 在 GitHub 创建一个私有仓库（例如 `inktree-data`）。
-2. 前往 **Settings → Developer settings → Personal access tokens → Fine-grained tokens** 创建一个最小权限 Token：
-   - Repository access：仅选择刚创建的私有仓库；
-   - Permissions → Contents：`Read and write`。
-3. 在墨纲中点击「连接云端」，选择 `GitHub 私有仓库`，填入仓库名、分支（默认 `main`）和 Token，点击「测试连接」并保存。
+- **Windows `.exe` / Android `.apk` 一键绑定**：在「云端同步设置」中点击 **一键登录 GitHub 自动建库**，按提示在任意浏览器打开 `https://github.com/login/device` 并输入 8 位验证码（支持一键复制验证码与授权链接，方便粘贴到 Edge 等浏览器），授权后自动创建并绑定私有仓库 `inktree-data`。
+- **iPhone Safari PWA 推荐扫码导入**：在桌面或安卓端配好后，点右上角 **扫码同步配置**，用 iPhone 扫码或粘贴配置码即可 2 秒完成绑定。
+- **手动绑定（单仓库最小权限 Fine-grained PAT）**：
+  1. 在 GitHub 创建一个私有仓库（例如 `inktree-data`，建议勾选 README）。
+  2. 前往 **Settings → Developer settings → Personal access tokens → Fine-grained tokens** 创建一个最小权限 Token：
+     - Repository access：仅选择刚创建的私有仓库；
+     - Permissions：点击 **`+ Add permissions`** → 勾选 **`Contents`** → 改为 **`Read and write`**。
+  3. 在墨纲「云端同步 → GitHub 私有仓库」粘贴 Token，点击「自动识别」并保存即可（所有外链按钮旁均提供 **复制链接** 选项）。
 
 ### 方式二：坚果云 / 通用 WebDAV
 
