@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeMindMapLayout } from '../core/mindMapLayout';
+import { computeMindMapLayout, resolveMindMapArrowTarget } from '../core/mindMapLayout';
 import type { MapLayout, MindNode } from '../types/document';
 
 function buildSampleTree(): MindNode {
@@ -81,5 +81,30 @@ describe('mindMapLayout', () => {
     expect(result.nodes).toHaveLength(10);
     const b1 = result.nodes.find((n) => n.id === 'b1');
     expect(b1?.hiddenCount).toBe(2);
+  });
+
+  it('resolveMindMapArrowTarget navigates accurately across logic-right, mind-both, and tree-down', () => {
+    const tree = buildSampleTree();
+
+    const logic = computeMindMapLayout(tree, 'logic-right');
+    expect(resolveMindMapArrowTarget(logic.nodes, tree, 'root', 'ArrowRight')).toBe('b1');
+    expect(resolveMindMapArrowTarget(logic.nodes, tree, 'b1', 'ArrowLeft')).toBe('root');
+    expect(resolveMindMapArrowTarget(logic.nodes, tree, 'b1', 'ArrowRight')).toBe('b1_1');
+    expect(resolveMindMapArrowTarget(logic.nodes, tree, 'b1', 'ArrowDown')).toBe('b2');
+
+    const both = computeMindMapLayout(tree, 'mind-both');
+    const leftBranch = both.nodes.find((n) => n.parentId === 'root' && n.side === 'left');
+    const rightBranch = both.nodes.find((n) => n.parentId === 'root' && n.side === 'right');
+    expect(leftBranch).toBeTruthy();
+    expect(rightBranch).toBeTruthy();
+    expect(resolveMindMapArrowTarget(both.nodes, tree, 'root', 'ArrowLeft')).toBe(leftBranch!.id);
+    expect(resolveMindMapArrowTarget(both.nodes, tree, 'root', 'ArrowRight')).toBe(rightBranch!.id);
+    expect(resolveMindMapArrowTarget(both.nodes, tree, leftBranch!.id, 'ArrowRight')).toBe('root');
+
+    const down = computeMindMapLayout(tree, 'tree-down');
+    expect(resolveMindMapArrowTarget(down.nodes, tree, 'root', 'ArrowDown')).toBe('b1');
+    expect(resolveMindMapArrowTarget(down.nodes, tree, 'b1', 'ArrowUp')).toBe('root');
+    expect(resolveMindMapArrowTarget(down.nodes, tree, 'b1', 'ArrowRight')).toBe('b2');
+    expect(resolveMindMapArrowTarget(down.nodes, tree, 'b2', 'ArrowLeft')).toBe('b1');
   });
 });

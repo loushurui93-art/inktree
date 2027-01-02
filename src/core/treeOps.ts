@@ -18,6 +18,22 @@ export function createNode(text = '', id?: string): MindNode {
   };
 }
 
+export function cloneNodeWithFreshIds(node: MindNode, isRoot = false): MindNode {
+  return {
+    id: generateId(isRoot ? 'root' : 'n'),
+    text: node.text,
+    ...(node.note !== undefined ? { note: node.note } : {}),
+    ...(node.link ? { link: { ...node.link } } : {}),
+    ...(node.tags ? { tags: [...node.tags] } : {}),
+    ...(node.todo ? { todo: node.todo } : {}),
+    ...(node.progress !== undefined ? { progress: node.progress } : {}),
+    ...(node.priority ? { priority: node.priority } : {}),
+    ...(node.images ? { images: node.images.map((img) => ({ ...img })) } : {}),
+    ...(node.collapsed ? { collapsed: true } : {}),
+    children: node.children.map((child) => cloneNodeWithFreshIds(child, false)),
+  };
+}
+
 export function createDocument(title = '未命名导图', folderId: string | null = null): MindMapDocument {
   const now = Date.now();
   return {

@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cloud,
+  Copy,
   FilePlus2,
   FileText,
   Folder as FolderIcon,
@@ -49,6 +50,7 @@ export function Sidebar() {
   const setFilter = useAppStore((s) => s.setFilter);
   const selectDocument = useAppStore((s) => s.selectDocument);
   const createNewDocument = useAppStore((s) => s.createNewDocument);
+  const duplicateDocument = useAppStore((s) => s.duplicateDocument);
   const togglePinDocument = useAppStore((s) => s.togglePinDocument);
   const trashDocument = useAppStore((s) => s.trashDocument);
   const restoreDocument = useAppStore((s) => s.restoreDocument);
@@ -65,6 +67,29 @@ export function Sidebar() {
   const [addingFolder, setAddingFolder] = useState(false);
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
   const [renamingFolderText, setRenamingFolderText] = useState('');
+  const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null);
+  const [confirmPurgeDocId, setConfirmPurgeDocId] = useState<string | null>(null);
+  const confirmTimerRef = useRef<number | null>(null);
+
+  const armConfirm = (setter: (id: string | null) => void, id: string) => {
+    if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    setter(id);
+    confirmTimerRef.current = window.setTimeout(() => {
+      confirmTimerRef.current = null;
+      setter(null);
+    }, 4000);
+  };
+
+  useEffect(() => {
+    setConfirmDeleteFolderId(null);
+    setConfirmPurgeDocId(null);
+  }, [filterMode, selectedFolderId]);
+
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    };
+  }, []);
 
   const activeFolders = useMemo(
     () => folders.filter((f) => !f.deletedAt),
@@ -290,45 +315,67 @@ export function Sidebar() {
                   </div>
                 );
               }
+              const isFolderSelected =
+                filterMode === 'folder' && selectedFolderId === folder.id;
               return (
                 <div key={folder.id} className="group flex items-center">
                   <button
                     type="button"
                     onClick={() => setFilter('folder', folder.id)}
                     className={`flex-1 min-w-0 flex items-center gap-2 px-2.5 h-8 rounded-md text-[13px] ink-transition cursor-pointer ${
-                      filterMode === 'folder' && selectedFolderId === folder.id
+                      isFolderSelected
                         ? 'bg-[var(--accent-tint)] text-[var(--accent)] font-medium'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     <FolderIcon className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate flex-1 text-left">{folder.name}</span>
-                    <span className="text-[12px] text-[var(--text-muted)] tabular-nums group-hover:hidden">
+                    <span className="text-[12px] text-[var(--text-muted)] tabular-nums hidden lg:inline lg:group-hover:hidden">
                       {count}
                     </span>
                   </button>
-                  <div className="hidden group-hover:flex items-center pr-1 gap-0.5">
+                  <div
+                    className={`${
+                      isFolderSelected || confirmDeleteFolderId === folder.id
+                        ? 'flex'
+                        : 'flex lg:hidden lg:group-hover:flex'
+                    } items-center pr-1 gap-0.5 shrink-0`}
+                  >
                     <button
                       type="button"
                       onClick={() => {
+                        setConfirmDeleteFolderId(null);
                         setRenamingFolderId(folder.id);
                         setRenamingFolderText(folder.name);
                       }}
-                      className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                       title="重命名文件夹"
                       aria-label="重命名文件夹"
                     >
                       <Pencil className="w-3 h-3" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void deleteFolder(folder.id)}
-                      className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--semantic-danger)]"
-                      title="删除文件夹"
-                      aria-label="删除文件夹"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
+                    {confirmDeleteFolderId === folder.id ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteFolderId(null);
+                          void deleteFolder(folder.id);
+                        }}
+                        className="px-1.5 h-5 rounded bg-[var(--semantic-danger-bg)] text-[11px] font-medium text-[var(--semantic-danger)] whitespace-nowrap cursor-pointer"
+                      >
+                        确认删?
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => armConfirm(setConfirmDeleteFolderId, folder.id)}
+                        className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--semantic-danger)] cursor-pointer"
+                        title="删除文件夹"
+                        aria-label="删除文件夹"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -387,40 +434,71 @@ export function Sidebar() {
                     </button>
                   </div>
 
-                  {/* Quick hover/active actions */}
-                  <div className="mt-1.5 hidden group-hover:flex items-center justify-between gap-1 pt-1 border-t border-[var(--border-hairline)]">
+                  {/* Quick hover / active / touch actions */}
+                  <div
+                    className={`mt-1.5 ${
+                      active || filterMode === 'trash' || confirmPurgeDocId === doc.id
+                        ? 'flex'
+                        : 'flex lg:hidden lg:group-hover:flex'
+                    } items-center justify-between gap-1 pt-1 border-t border-[var(--border-hairline)]`}
+                  >
                     {filterMode === 'trash' ? (
                       <>
                         <button
                           type="button"
-                          onClick={() => void restoreDocument(doc.id)}
+                          onClick={() => {
+                            setConfirmPurgeDocId(null);
+                            void restoreDocument(doc.id);
+                          }}
                           className="inline-flex items-center gap-1 text-[12px] text-[var(--accent)] hover:underline cursor-pointer"
                         >
                           <RotateCcw className="w-3 h-3" />
                           恢复
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void purgeDocument(doc.id)}
-                          className="inline-flex items-center gap-1 text-[12px] text-[var(--semantic-danger)] hover:underline cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          彻底删除
-                        </button>
+                        {confirmPurgeDocId === doc.id ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmPurgeDocId(null);
+                              void purgeDocument(doc.id);
+                            }}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--semantic-danger-bg)] text-[11.5px] font-medium text-[var(--semantic-danger)] cursor-pointer"
+                          >
+                            确认彻底删除?
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => armConfirm(setConfirmPurgeDocId, doc.id)}
+                            className="inline-flex items-center gap-1 text-[12px] text-[var(--semantic-danger)] hover:underline cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            彻底删除
+                          </button>
+                        )}
                       </>
                     ) : (
                       <>
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1 min-w-0">
                           <button
                             type="button"
                             onClick={() => void togglePinDocument(doc.id)}
-                            className={`p-1 rounded hover:bg-[var(--bg-subtle)] cursor-pointer ${
+                            className={`p-1 rounded hover:bg-[var(--bg-subtle)] cursor-pointer shrink-0 ${
                               doc.pinned ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
                             }`}
                             title={doc.pinned ? '取消置顶' : '置顶'}
                             aria-label={doc.pinned ? '取消置顶' : '置顶'}
                           >
                             <Pin className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void duplicateDocument(doc.id)}
+                            className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-subtle)] cursor-pointer shrink-0"
+                            title="创建副本"
+                            aria-label="创建副本"
+                          >
+                            <Copy className="w-3 h-3" />
                           </button>
                           {activeFolders.length > 0 && (
                             <select
@@ -443,7 +521,7 @@ export function Sidebar() {
                         <button
                           type="button"
                           onClick={() => void trashDocument(doc.id)}
-                          className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--semantic-danger)] hover:bg-[var(--semantic-danger-bg)] cursor-pointer"
+                          className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--semantic-danger)] hover:bg-[var(--semantic-danger-bg)] cursor-pointer shrink-0"
                           title="移入回收站"
                           aria-label="移入回收站"
                         >

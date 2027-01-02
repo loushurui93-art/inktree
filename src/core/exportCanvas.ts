@@ -107,7 +107,11 @@ export function buildStandaloneSvg(
     const fontSize = isRoot ? 16 : isL1 ? 14 : 13;
     const fontWeight = isRoot ? 600 : isL1 ? 500 : 400;
     const padX = isRoot ? 18 : 14;
-    const innerW = Math.max(40, item.width - padX * 2);
+    const prefixW =
+      (item.node.todo ? 18 : 0) +
+      (item.node.priority ? 27 : 0) +
+      (item.node.progress !== undefined ? 17 : 0);
+    const innerW = Math.max(40, item.width - padX * 2 - prefixW);
     const lines = wrapText(item.node.text || '（空节点）', innerW, fontSize);
     const lineHeight = isRoot ? 24 : 20;
 

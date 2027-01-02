@@ -9,9 +9,13 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
-import { computeMindMapLayout, type NodeSize } from '../core/mindMapLayout';
+import {
+  computeMindMapLayout,
+  resolveMindMapArrowTarget,
+  type NodeSize,
+} from '../core/mindMapLayout';
 import type { MapLayout } from '../types/document';
-import { findNode, findParent } from '../core/treeOps';
+import { findNode } from '../core/treeOps';
 import { useAppStore } from '../store/useAppStore';
 import { MindMapNodeCard } from './MindMapNodeCard';
 
@@ -49,6 +53,8 @@ export function MindMapView() {
   const activeDoc = documents.find((d) => d.id === activeDocId) ?? null;
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const viewRef = useRef({ scale: 1, offset: { x: 0, y: 0 } });
+  viewRef.current = { scale, offset };
   const [allCollapsed, setAllCollapsed] = useState(false);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const draggedNodeIdRef = useRef<string | null>(null);
@@ -173,25 +179,28 @@ export function MindMapView() {
           e.preventDefault();
           removeNode(targetId);
         }
-      } else if (e.key === 'ArrowLeft') {
-        const p = findParent(activeDoc.root, targetId);
-        if (p) setSelectedNodeId(p.parent.id);
-      } else if (e.key === 'ArrowRight') {
-        const n = findNode(activeDoc.root, targetId);
-        if (n && n.children.length > 0 && !n.collapsed) {
-          setSelectedNodeId(n.children[0].id);
-        }
-      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-        const p = findParent(activeDoc.root, targetId);
-        if (p) {
-          const next = p.parent.children[p.index + (e.key === 'ArrowDown' ? 1 : -1)];
-          if (next) setSelectedNodeId(next.id);
+      } else if (
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown'
+      ) {
+        if (!layoutResult) return;
+        const nextId = resolveMindMapArrowTarget(
+          layoutResult.nodes,
+          activeDoc.root,
+          targetId,
+          e.key
+        );
+        if (nextId) {
+          e.preventDefault();
+          setSelectedNodeId(nextId);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDoc, selectedNodeId, editingNodeId, addChildNode, addSiblingAfter, removeNode, setEditingNodeId, setSelectedNodeId, undo, redo]);
+  }, [activeDoc, layoutResult, selectedNodeId, editingNodeId, addChildNode, addSiblingAfter, removeNode, setEditingNodeId, setSelectedNodeId, undo, redo]);
 
   // Paste image directly onto selected node
   useEffect(() => {
@@ -285,18 +294,33 @@ export function MindMapView() {
     if (pointersRef.current.size === 0) panStartRef.current = null;
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-    const delta = e.deltaY < 0 ? 1.1 : 0.91;
-    const nextScale = Math.max(0.2, Math.min(2.5, scale * delta));
-    const worldX = (mx - offset.x) / scale;
-    const worldY = (my - offset.y) / scale;
-    setScale(nextScale);
-    setOffset({ x: mx - worldX * nextScale, y: my - worldY * nextScale });
-  };
+  // Non-passive native wheel listener: trackpad 2-finger pan + cursor-centered zoom without browser warnings
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const { scale: curScale, offset: curOffset } = viewRef.current;
+      if (!e.ctrlKey && !e.metaKey && Math.abs(e.deltaX) > 0) {
+        setOffset({
+          x: curOffset.x - e.deltaX,
+          y: curOffset.y - e.deltaY,
+        });
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const delta = e.deltaY < 0 ? 1.1 : 0.91;
+      const nextScale = Math.max(0.2, Math.min(2.5, curScale * delta));
+      const worldX = (mx - curOffset.x) / curScale;
+      const worldY = (my - curOffset.y) / curScale;
+      setScale(nextScale);
+      setOffset({ x: mx - worldX * nextScale, y: my - worldY * nextScale });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [activeDoc?.id]);
 
   const zoomBy = (factor: number) => {
     const el = containerRef.current;
@@ -323,7 +347,6 @@ export function MindMapView() {
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
-      onWheel={handleWheel}
       className="relative flex-1 h-full w-full overflow-hidden bg-[var(--bg-canvas)] mindmap-dot-bg cursor-grab active:cursor-grabbing select-none"
       style={{ touchAction: 'none' }}
       aria-label="思维导图画布"

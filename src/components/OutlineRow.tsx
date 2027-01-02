@@ -12,6 +12,7 @@ import {
 import type { MindNode } from '../types/document';
 import { countDescendants } from '../core/treeOps';
 import { sanitizeSafeUrl } from '../core/urlSafety';
+import { SafeMarkdownNote } from '../core/safeMarkdown';
 import { openExternalUrl } from '../tauri/bridge';
 import { useAppStore } from '../store/useAppStore';
 import { ProgressRing } from './ProgressRing';
@@ -396,17 +397,25 @@ export function OutlineRow({
 
         {/* Markdown Note preview */}
         {node.note?.trim() && (
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             onClick={(e) => {
               e.stopPropagation();
               setSelectedNodeId(node.id);
               setInspectorOpen(true);
             }}
-            className="block text-left pl-0.5 text-[13px] text-[var(--text-secondary)] leading-relaxed whitespace-pre-wrap line-clamp-3 hover:text-[var(--text-primary)] ink-transition cursor-pointer"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setSelectedNodeId(node.id);
+                setInspectorOpen(true);
+              }
+            }}
+            className="block text-left pl-0.5 text-[13px] text-[var(--text-secondary)] leading-relaxed line-clamp-3 hover:text-[var(--text-primary)] ink-transition cursor-pointer"
           >
-            {node.note}
-          </button>
+            <SafeMarkdownNote text={node.note} />
+          </div>
         )}
 
         {/* Image thumbnails */}

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  cloneNodeWithFreshIds,
   createDocument,
   createNode,
   deleteNode,
@@ -167,5 +168,24 @@ describe('treeOps', () => {
       'c1',
       'c2',
     ]);
+  });
+
+  it('cloneNodeWithFreshIds deep-clones subtree with distinct ids without mutating source', () => {
+    const orig = createNode('原主题', 'root_orig');
+    orig.note = '备注';
+    orig.tags = ['t1'];
+    orig.children = [{ id: 'c_orig', text: '子项', todo: 'open', children: [] }];
+
+    const cloned = cloneNodeWithFreshIds(orig, true);
+    expect(cloned.id).not.toBe(orig.id);
+    expect(cloned.children[0].id).not.toBe(orig.children[0].id);
+    expect(cloned.text).toBe('原主题');
+    expect(cloned.note).toBe('备注');
+    expect(cloned.tags).toEqual(['t1']);
+
+    cloned.tags!.push('t2');
+    cloned.children[0].text = '改过';
+    expect(orig.tags).toEqual(['t1']);
+    expect(orig.children[0].text).toBe('子项');
   });
 });

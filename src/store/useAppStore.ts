@@ -12,6 +12,7 @@ import type {
 } from '../types/document';
 import type { SyncConfig, SyncConflict, SyncStatus } from '../types/sync';
 import {
+  cloneNodeWithFreshIds,
   collectAssetHashes,
   createDocument,
   deleteNode,
@@ -224,6 +225,7 @@ export interface AppState {
   selectDocument: (id: string) => void;
   createNewDocument: (title?: string, folderId?: string | null) => Promise<MindMapDocument>;
   importDocument: (doc: MindMapDocument) => Promise<void>;
+  duplicateDocument: (id: string) => Promise<void>;
   importWorkspaceBackup: (backup: WorkspaceBackup) => Promise<void>;
   renameDocument: (id: string, title: string) => Promise<void>;
   togglePinDocument: (id: string) => Promise<void>;
@@ -639,6 +641,39 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
       void saveLastActiveDocId(cleanDoc.id);
       get().pushToast(`已导入「${cleanDoc.title}」`, 'success');
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    duplicateDocument: async (id) => {
+      const doc = get().documents.find((d) => d.id === id);
+      if (!doc) return;
+      const now = Date.now();
+      const baseTitle = doc.title || doc.root.text || '未命名导图';
+      const copyTitle = `${baseTitle}（副本）`;
+      const clonedRoot = cloneNodeWithFreshIds(doc.root, true);
+      clonedRoot.text = copyTitle;
+      const copyDoc: MindMapDocument = {
+        ...doc,
+        id: generateId('doc'),
+        title: copyTitle,
+        pinned: false,
+        root: clonedRoot,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      };
+      await markDocDirtyAndSave(copyDoc);
+      set((s) => ({
+        documents: [copyDoc, ...s.documents],
+        activeDocId: copyDoc.id,
+        selectedNodeId: copyDoc.root.id,
+        focusedNodeId: null,
+        filterMode: s.filterMode === 'trash' ? 'all' : s.filterMode,
+      }));
+      void saveLastActiveDocId(copyDoc.id);
+      get().pushToast(`已创建副本「${copyTitle}」`, 'success');
       if (get().syncConfig.provider !== 'none') {
         scheduleDebouncedSync(() => get().triggerSyncNow(true));
       }

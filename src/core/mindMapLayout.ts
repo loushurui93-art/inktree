@@ -1,5 +1,5 @@
 import type { MapLayout, MindNode } from '../types/document';
-import { countDescendants } from './treeOps';
+import { countDescendants, findNode, findParent } from './treeOps';
 
 export interface NodeSize {
   width: number;
@@ -69,7 +69,7 @@ export function estimateNodeSize(node: MindNode, depth: number): NodeSize {
   const rawW = visualChars * charW + horizontalPad + extraPrefix;
   const width = Math.max(minCardW, Math.min(maxCardW, Math.ceil(rawW)));
 
-  const innerW = Math.max(40, width - horizontalPad);
+  const innerW = Math.max(40, width - horizontalPad - extraPrefix);
   const lines = Math.max(1, Math.ceil((visualChars * charW) / innerW));
   let height = (depth === 0 ? 24 : 16) + lines * (depth === 0 ? 25 : 21);
 
@@ -420,4 +420,75 @@ export function computeMindMapLayout(
   };
   placeDown(root, 0, 0, 0, null);
   return { nodes, edges, bounds: calcBounds(nodes) };
+}
+
+export function resolveMindMapArrowTarget(
+  layoutNodes: LayoutNode[],
+  root: MindNode,
+  currentId: string,
+  key: 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown'
+): string | null {
+  const byId = new Map(layoutNodes.map((n) => [n.id, n]));
+  const current = byId.get(currentId);
+  if (!current) return null;
+
+  const visibleChildren = layoutNodes.filter((n) => n.parentId === currentId);
+  const parentInfo = findParent(root, currentId);
+  const currentNode = findNode(root, currentId);
+  const firstChildId =
+    currentNode && !currentNode.collapsed && visibleChildren.length > 0
+      ? visibleChildren[0].id
+      : null;
+
+  const pickSibling = (delta: -1 | 1, matchSide?: LayoutNode['side']): string | null => {
+    if (!current.parentId) return null;
+    const siblings = layoutNodes.filter(
+      (n) => n.parentId === current.parentId && (!matchSide || n.side === matchSide)
+    );
+    const idx = siblings.findIndex((n) => n.id === currentId);
+    if (idx === -1) return null;
+    return siblings[idx + delta]?.id ?? null;
+  };
+
+  if (current.side === 'center' || current.id === root.id) {
+    const rightChildren = visibleChildren.filter((n) => n.side === 'right');
+    const leftChildren = visibleChildren.filter((n) => n.side === 'left');
+    const downChildren = visibleChildren.filter((n) => n.side === 'down');
+
+    if (downChildren.length > 0 && rightChildren.length === 0 && leftChildren.length === 0) {
+      return key === 'ArrowDown' ? downChildren[0].id : null;
+    }
+    if (key === 'ArrowRight') {
+      return rightChildren[0]?.id ?? firstChildId;
+    }
+    if (key === 'ArrowLeft') {
+      return leftChildren[0]?.id ?? null;
+    }
+    if (key === 'ArrowDown') {
+      return downChildren[0]?.id ?? null;
+    }
+    return null;
+  }
+
+  if (current.side === 'down') {
+    if (key === 'ArrowUp') return parentInfo?.parent.id ?? null;
+    if (key === 'ArrowDown') return firstChildId;
+    if (key === 'ArrowLeft') return pickSibling(-1, 'down');
+    if (key === 'ArrowRight') return pickSibling(1, 'down');
+    return null;
+  }
+
+  if (current.side === 'left') {
+    if (key === 'ArrowRight') return parentInfo?.parent.id ?? null;
+    if (key === 'ArrowLeft') return firstChildId;
+    if (key === 'ArrowUp') return pickSibling(-1, 'left');
+    if (key === 'ArrowDown') return pickSibling(1, 'left');
+    return null;
+  }
+
+  if (key === 'ArrowLeft') return parentInfo?.parent.id ?? null;
+  if (key === 'ArrowRight') return firstChildId;
+  if (key === 'ArrowUp') return pickSibling(-1, 'right');
+  if (key === 'ArrowDown') return pickSibling(1, 'right');
+  return null;
 }

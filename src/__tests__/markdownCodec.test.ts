@@ -7,6 +7,7 @@ import {
   importFromMarkdown,
   tryParseWorkspaceBackup,
 } from '../core/markdownCodec';
+import { parseMarkdownInline } from '../core/safeMarkdown';
 
 describe('markdownCodec', () => {
   it('round-trips hierarchy, todos, tags, links, and Chinese notes', () => {
@@ -95,6 +96,24 @@ describe('markdownCodec', () => {
         height: 240,
         dataBase64: 'AAECAw==',
       },
+    ]);
+  });
+
+  it('parseMarkdownInline parses bold, italic, code, safe links and strips unsafe URLs', () => {
+    const tokens = parseMarkdownInline(
+      '说明 **加粗** *斜体* `code` [安全](https://example.com) [危险](javascript:alert(1))'
+    );
+    expect(tokens).toEqual([
+      { type: 'text', value: '说明 ' },
+      { type: 'bold', value: '加粗' },
+      { type: 'text', value: ' ' },
+      { type: 'italic', value: '斜体' },
+      { type: 'text', value: ' ' },
+      { type: 'code', value: 'code' },
+      { type: 'text', value: ' ' },
+      { type: 'link', label: '安全', url: 'https://example.com/' },
+      { type: 'text', value: ' ' },
+      { type: 'text', value: '[危险]' },
     ]);
   });
 });

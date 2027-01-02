@@ -3,6 +3,7 @@ import { ExternalLink, ImagePlus, Link2, Tag, Trash2, X } from 'lucide-react';
 import type { PriorityLevel, ProgressValue } from '../types/document';
 import { findNode } from '../core/treeOps';
 import { sanitizeSafeUrl } from '../core/urlSafety';
+import { SafeMarkdownNote } from '../core/safeMarkdown';
 import { openExternalUrl } from '../tauri/bridge';
 import { useAppStore } from '../store/useAppStore';
 import { ImageThumb } from './ImageThumb';
@@ -28,7 +29,12 @@ export function NodeDetailPanel() {
   const setLightboxAsset = useAppStore((s) => s.setLightboxAsset);
 
   const [tagDraft, setTagDraft] = useState('');
+  const [notePreview, setNotePreview] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setNotePreview(false);
+  }, [selectedNodeId]);
 
   useEffect(() => {
     if (!inspectorOpen) return;
@@ -152,17 +158,38 @@ export function NodeDetailPanel() {
 
         {/* Markdown Note */}
         <section className="space-y-2">
-          <label htmlFor="node-note-input" className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-            备注（支持多行 / Markdown）
-          </label>
-          <textarea
-            id="node-note-input"
-            rows={4}
-            value={node.note ?? ''}
-            onChange={(e) => patchNode(node.id, { note: e.target.value || undefined })}
-            placeholder="补充背景说明、要点或草稿..."
-            className="w-full p-2.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] resize-y ink-transition leading-relaxed"
-          />
+          <div className="flex items-center justify-between">
+            <label htmlFor="node-note-input" className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+              备注（支持多行 / Markdown）
+            </label>
+            {node.note?.trim() && (
+              <button
+                type="button"
+                onClick={() => setNotePreview((v) => !v)}
+                className="text-[12px] text-[var(--accent)] hover:underline cursor-pointer"
+              >
+                {notePreview ? '编辑' : '预览'}
+              </button>
+            )}
+          </div>
+          {notePreview && node.note?.trim() ? (
+            <div
+              onClick={() => setNotePreview(false)}
+              className="min-h-[96px] p-2.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[13px] text-[var(--text-secondary)] leading-relaxed cursor-text"
+              title="点击切回编辑"
+            >
+              <SafeMarkdownNote text={node.note} />
+            </div>
+          ) : (
+            <textarea
+              id="node-note-input"
+              rows={4}
+              value={node.note ?? ''}
+              onChange={(e) => patchNode(node.id, { note: e.target.value || undefined })}
+              placeholder="补充背景说明、要点或草稿... 支持 **加粗**、*斜体*、`代码`、- 列表、[链接](url)"
+              className="w-full p-2.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] resize-y ink-transition leading-relaxed"
+            />
+          )}
         </section>
 
         {/* Hyperlink */}

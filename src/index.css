@@ -115,3 +115,12 @@ body,
   background-image: radial-gradient(var(--border-hairline) 1px, transparent 1px);
   background-size: 24px 24px;
 }
+
+/* Prevent iOS Safari auto-zoom when focusing inputs smaller than 16px */
+@media (max-width: 767px) {
+  input:not([type='checkbox']):not([type='radio']),
+  select,
+  textarea:not(.font-serif-ink) {
+    font-size: 16px;
+  }
+}

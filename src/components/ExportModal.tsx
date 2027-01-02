@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Archive, Download, FileCode2, FileImage, FileJson, FileText, Upload, X } from 'lucide-react';
+import { Archive, Download, FileCode2, FileImage, FileJson, FileText, Network, Upload, X } from 'lucide-react';
 import { computeMindMapLayout } from '../core/mindMapLayout';
+import { exportToOpml, importFromOpml } from '../core/opmlCodec';
 import {
   exportToJson,
   exportToMarkdown,
@@ -129,6 +130,16 @@ export function ExportModal() {
     if (saved) pushToast('已导出 JSON 数据', 'success');
   };
 
+  const handleExportOpml = async () => {
+    if (!activeDoc) return;
+    const opml = exportToOpml(activeDoc);
+    const saved = await saveOrShareFile(
+      new Blob([opml], { type: 'text/x-opml;charset=utf-8' }),
+      `${sanitizeFilename(activeDoc.title)}.opml`
+    );
+    if (saved) pushToast('已导出 OPML 文件（兼容幕布）', 'success');
+  };
+
   const handleExportWorkspace = async () => {
     setBusy(true);
     try {
@@ -196,7 +207,8 @@ export function ExportModal() {
   const handleImportFile = async (file: File) => {
     try {
       const text = await file.text();
-      if (file.name.toLowerCase().endsWith('.json')) {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.json')) {
         const backup = tryParseWorkspaceBackup(text);
         if (backup) {
           await importWorkspaceBackup(backup);
@@ -204,6 +216,10 @@ export function ExportModal() {
           const doc = importFromJson(text);
           await importDocument(doc);
         }
+      } else if (lower.endsWith('.opml') || lower.endsWith('.xml')) {
+        const baseName = file.name.replace(/\.(opml|xml)$/i, '');
+        const doc = importFromOpml(text, baseName || '导入的 OPML 导图');
+        await importDocument(doc);
       } else {
         const baseName = file.name.replace(/\.(md|markdown|txt)$/i, '');
         const doc = importFromMarkdown(text, baseName || '导入的导图');
@@ -296,6 +312,16 @@ export function ExportModal() {
                     desc="单篇结构备份"
                     onClick={() => void handleExportJson()}
                   />
+                  <div className="col-span-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleExportOpml()}
+                      className="w-full flex items-center justify-center gap-2 h-9 px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:border-[var(--accent)] hover:bg-[var(--accent-tint)] text-[13px] font-medium text-[var(--text-primary)] ink-transition cursor-pointer"
+                    >
+                      <Network className="w-4 h-4 text-[var(--accent)]" />
+                      <span>OPML（幕布 / WorkFlowy 通用）</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <p className="text-center text-[13px] text-[var(--text-muted)] py-4">
@@ -327,7 +353,7 @@ export function ExportModal() {
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-[12.5px] text-[var(--text-secondary)]">
-                  粘贴 Markdown 大纲，或直接选择 .md / .json 文件
+                  粘贴 Markdown 大纲，或直接选择 .md / .opml / .json 文件
                 </span>
                 <button
                   type="button"
@@ -339,7 +365,7 @@ export function ExportModal() {
                 <input
                   ref={fileRef}
                   type="file"
-                  accept=".md,.markdown,.txt,.json"
+                  accept=".md,.markdown,.txt,.json,.opml,.xml"
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];

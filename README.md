@@ -6,7 +6,7 @@
 
 **极速打开、本地优先、自带云端（BYOC）的双视图大纲与思维导图**
 
-[![Version](https://img.shields.io/badge/version-v0.5.0-2F5D50?style=flat-square)](https://github.com/loushurui93-art/inktree/releases/tag/v0.5.0)
+[![Version](https://img.shields.io/badge/version-v0.6.0-2F5D50?style=flat-square)](https://github.com/loushurui93-art/inktree/releases/tag/v0.6.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2F5D50?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20iPhone%20PWA-5CA690?style=flat-square)](#三端安装与快速开始)
 [![Stack](https://img.shields.io/badge/stack-React%2019%20%C2%B7%20TypeScript%20%C2%B7%20Tauri%202-3A5A50?style=flat-square)](#技术架构与本地开发构建)
@@ -80,11 +80,11 @@
   - **大纲视图**：支持任意节点圆点聚焦进入子分支、顶部面包屑返回上层、键盘全流程操作与折叠/展开。
   - **思维导图视图**：一键切换 **向右逻辑图**、**左右脑图**、**向下树状图**，内置自适应居中（Fit View）与缩放控制。
 - **节点富内容**
-  - Markdown 备注、安全超链接（过滤危险协议）、彩色标签、待办勾选、进度圆环（`0%–100%`）、优先级（`P1–P3`）。
+  - **安全 Markdown 备注**（支持 `**加粗**`、`*斜体*`、`` `代码` ``、链接与无序列表，大纲实时预览 + 属性面板编辑/预览切换）、安全超链接（过滤危险协议）、彩色标签、待办勾选、进度圆环（`0%–100%`）、优先级（`P1–P3`）。
   - **节点插图**：支持 `Ctrl/Cmd+V` 粘贴或选图，客户端自动压缩为 WebP 并按内容哈希分离存储为 `assets/<sha256>.webp`，同一张图永不重复上传。
 - **文档管理与导入导出**
-  - 文件夹分类、文档置顶、全文实时搜索、`Ctrl/Cmd+F` 文档内节点搜索与自动展开定位、大纲 **全部折叠/展开** 与 **未完成待办 / `#标签` 筛选**、回收站（软删除可恢复）。
-  - 支持导出 **PNG / SVG 图片、Markdown、JSON（单篇或全库备份，可选内嵌本地图片完全离线迁移）**，以及从 **Markdown / JSON（含全库备份与图片还原）** 导入重建导图；移动端支持调用系统分享面板保存/发送。
+  - 文件夹分类、文档置顶、**一键复制副本**、删除二次确认防误触、全文实时搜索、`Ctrl/Cmd+F` 文档内节点搜索与自动展开定位、大纲 **全部折叠/展开** 与 **未完成待办 / `#标签` 筛选**、回收站（触控端直接可操作）。
+  - 支持导出 **PNG / SVG 图片、Markdown、OPML（幕布 / WorkFlowy 通用）、JSON（单篇或全库备份，可选内嵌本地图片完全离线迁移）**，以及从 **Markdown / OPML / JSON（含全库备份与图片还原）** 导入重建导图；移动端支持调用系统分享面板保存/发送。
 - **安全与可靠**
   - 文本输入自动合并撤销栈（`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z`）并同步云端；大纲视图在手机/平板端配备底部悬浮触控编辑条（提升/缩进/上移/下移/子项/属性/撤销）。
   - 严格的三向对比同步引擎，支持 GitHub/WebDAV ETag `304` 零额度轮询、并发拉取、瞬时网络抖动自动重试、桌面端本机热切换代理与 **网络诊断**、离线图片失败一键重试、以及 **冲突差异节点预览（`+`/`~`/`-`）**。
@@ -96,8 +96,8 @@
 
 | 平台 | 获取方式 | 特点与说明 |
 | --- | --- | --- |
-| **Windows 10/11** | [下载 `InkTree_0.5.0_x64-setup.exe`](https://github.com/loushurui93-art/inktree/releases/tag/v0.5.0) | Tauri 2 原生客户端（支持 **本机热代理/SOCKS5**、**一键登录 GitHub 自动建库** 与 **坚果云直连**） |
-| **Android 平板 / 手机** | [下载 `InkTree_v0.5.0_android-arm64.apk`](https://github.com/loushurui93-art/inktree/releases/tag/v0.5.0) | ARM64 原生安装包（固定正式签名支持无缝覆盖升级，支持 **一键登录** 与 **坚果云直连**） |
+| **Windows 10/11** | [下载 `InkTree_0.6.0_x64-setup.exe`](https://github.com/loushurui93-art/inktree/releases/tag/v0.6.0) | Tauri 2 原生客户端（支持 **本机热代理/SOCKS5**、**一键登录 GitHub 自动建库** 与 **坚果云直连**） |
+| **Android 平板 / 手机** | [下载 `InkTree_v0.6.0_android-arm64.apk`](https://github.com/loushurui93-art/inktree/releases/tag/v0.6.0) | ARM64 原生安装包（固定正式签名支持无缝覆盖升级，支持 **一键登录** 与 **坚果云直连**） |
 | **iPhone / 任意浏览器** | 打开 [loushurui93-art.github.io/inktree](https://loushurui93-art.github.io/inktree/) | HTTPS PWA：在 iPhone **Safari** 打开 → 点击底部分享按钮 → **添加到主屏幕** 即可全屏离线使用 |
 
 > 提示：所有安装包均由 GitHub Actions 自动构建并发布在 [Releases 页面](https://github.com/loushurui93-art/inktree/releases)。
