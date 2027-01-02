@@ -1,10 +1,13 @@
 import { SyncNetworkError } from '../types/sync';
 
+export const DEFAULT_HTTP_TIMEOUT_MS = 25_000;
+
 export interface HttpRequest {
   url: string;
   method: string;
   headers?: Record<string, string>;
   body?: string | Uint8Array | ArrayBuffer;
+  timeoutMs?: number;
 }
 
 export interface HttpResponse {
@@ -29,6 +32,9 @@ function normalizeHeaders(headers: Headers): Record<string, string> {
 
 const defaultBrowserHttpClient: HttpClient = {
   async request(req: HttpRequest): Promise<HttpResponse> {
+    const controller = new AbortController();
+    const timeoutMs = req.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+    const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
     try {
       let bodyInit: BodyInit | undefined;
       if (req.body instanceof Uint8Array) {
@@ -43,6 +49,7 @@ const defaultBrowserHttpClient: HttpClient = {
         headers: req.headers,
         body: bodyInit,
         cache: 'no-store',
+        signal: controller.signal,
       });
       return {
         status: res.status,
@@ -52,6 +59,9 @@ const defaultBrowserHttpClient: HttpClient = {
         bytes: async () => new Uint8Array(await res.arrayBuffer()),
       };
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new SyncNetworkError('网络请求超时，请检查网络连接或代理设置', false);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const isCorsLikely =
         typeof window !== 'undefined' &&
@@ -62,6 +72,8 @@ const defaultBrowserHttpClient: HttpClient = {
           : `网络请求失败：${msg}`,
         isCorsLikely
       );
+    } finally {
+      globalThis.clearTimeout(timer);
     }
   },
 };

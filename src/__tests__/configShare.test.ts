@@ -45,6 +45,15 @@ describe('configShare', () => {
     await expect(decodeSyncConfigCode(code, '000000')).rejects.toThrow(/口令|损坏/);
   });
 
+  it('round-trips optional apiBaseUrl for GitHub config', async () => {
+    const withProxy: SyncConfig = {
+      ...ghCfg,
+      apiBaseUrl: 'https://gh-proxy.example.workers.dev',
+    };
+    const code = await encodeSyncConfigCode(withProxy, '135790');
+    expect(await decodeSyncConfigCode(code, '135790')).toEqual(withProxy);
+  });
+
   it('rejects invalid prefixes and unconfigured provider', async () => {
     expect(inspectSyncConfigCode('hello-world')).toEqual({ valid: false, encrypted: false });
     await expect(decodeSyncConfigCode('hello-world')).rejects.toThrow();

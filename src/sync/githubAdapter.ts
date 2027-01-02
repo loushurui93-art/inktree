@@ -245,6 +245,23 @@ export async function createGithubSyncRepo(
   }
 }
 
+interface GithubEtagCacheEntry {
+  foldersEtag?: string;
+  foldersData?: { content: string; version: string };
+  mapsEtag?: string;
+  mapsData?: RemoteFileMeta[];
+}
+
+const githubEtagCache = new Map<string, GithubEtagCacheEntry>();
+
+export function clearGithubEtagCache(remoteKey?: string): void {
+  if (remoteKey) {
+    githubEtagCache.delete(remoteKey);
+  } else {
+    githubEtagCache.clear();
+  }
+}
+
 export class GithubSyncAdapter implements SyncAdapter {
   public readonly remoteKey: string;
   private readonly cfg: GithubSyncConfig;
@@ -354,15 +371,42 @@ export class GithubSyncAdapter implements SyncAdapter {
   }
 
   async listMaps(): Promise<RemoteFileMeta[]> {
+    const cache = githubEtagCache.get(this.remoteKey);
+    const extra: Record<string, string> = {};
+    if (cache?.mapsEtag && cache.mapsData) {
+      extra['If-None-Match'] = cache.mapsEtag;
+    }
+
     const res = await getHttpClient().request({
       url: this.contentUrl('maps', true),
       method: 'GET',
-      headers: this.headers(),
+      headers: this.headers(extra),
     });
-    if (res.status === 404) return [];
+    if (res.status === 304 && cache?.mapsData) {
+      return cache.mapsData;
+    }
+    if (res.status === 404) {
+      if (cache) {
+        delete cache.mapsEtag;
+        delete cache.mapsData;
+      }
+      return [];
+    }
     if (res.status === 409) {
       const txt = await res.text();
-      if (txt.toLowerCase().includes('empty')) return [];
+      if (txt.toLowerCase().includes('empty')) {
+        if (cache) {
+          delete cache.mapsEtag;
+          delete cache.mapsData;
+        }
+        return [];
+      }
+    }
+    if (res.status === 401 || res.status === 403) {
+      if (cache) {
+        delete cache.mapsEtag;
+        delete cache.mapsData;
+      }
     }
     this.handleCommonErrors(res);
     if (res.status !== 200) {
@@ -374,14 +418,24 @@ export class GithubSyncAdapter implements SyncAdapter {
       sha: string;
       type: string;
     }>;
-    if (!Array.isArray(items)) return [];
-    return items
-      .filter((item) => item.type === 'file' && item.name.endsWith('.json'))
-      .map((item) => ({
-        id: item.name.slice(0, -5),
-        path: item.path,
-        version: item.sha,
-      }));
+    const result = !Array.isArray(items)
+      ? []
+      : items
+          .filter((item) => item.type === 'file' && item.name.endsWith('.json'))
+          .map((item) => ({
+            id: item.name.slice(0, -5),
+            path: item.path,
+            version: item.sha,
+          }));
+    const etag = res.headers['etag'];
+    if (etag) {
+      githubEtagCache.set(this.remoteKey, {
+        ...cache,
+        mapsEtag: etag,
+        mapsData: result,
+      });
+    }
+    return result;
   }
 
   private async readJsonFile(relPath: string): Promise<{ content: string; version: string } | null> {
@@ -470,12 +524,18 @@ export class GithubSyncAdapter implements SyncAdapter {
     content: string,
     expectedVersion: string | null
   ): Promise<{ version: string }> {
-    return this.writeJsonFile(
+    const res = await this.writeJsonFile(
       `maps/${id}.json`,
       content,
       expectedVersion,
       `InkTree sync map: ${id}`
     );
+    const cache = githubEtagCache.get(this.remoteKey);
+    if (cache) {
+      delete cache.mapsEtag;
+      delete cache.mapsData;
+    }
+    return res;
   }
 
   async deleteMap(id: string, expectedVersion?: string | null): Promise<void> {
@@ -503,17 +563,106 @@ export class GithubSyncAdapter implements SyncAdapter {
     if (res.status !== 200) {
       throw new Error(`删除云端导图失败（HTTP ${res.status}）`);
     }
+    const cache = githubEtagCache.get(this.remoteKey);
+    if (cache) {
+      delete cache.mapsEtag;
+      delete cache.mapsData;
+    }
   }
 
   async readFolders(): Promise<{ content: string; version: string } | null> {
-    return this.readJsonFile('folders.json');
+    const cache = githubEtagCache.get(this.remoteKey);
+    const extra: Record<string, string> = {};
+    if (cache?.foldersEtag && cache.foldersData) {
+      extra['If-None-Match'] = cache.foldersEtag;
+    }
+
+    const res = await getHttpClient().request({
+      url: this.contentUrl('folders.json', true),
+      method: 'GET',
+      headers: this.headers(extra),
+    });
+    if (res.status === 304 && cache?.foldersData) {
+      return cache.foldersData;
+    }
+    if (res.status === 404) {
+      if (cache) {
+        delete cache.foldersEtag;
+        delete cache.foldersData;
+      }
+      return null;
+    }
+    if (res.status === 409) {
+      const txt = await res.text();
+      if (txt.toLowerCase().includes('empty')) {
+        if (cache) {
+          delete cache.foldersEtag;
+          delete cache.foldersData;
+        }
+        return null;
+      }
+    }
+    if (res.status === 401 || res.status === 403) {
+      if (cache) {
+        delete cache.foldersEtag;
+        delete cache.foldersData;
+      }
+    }
+    this.handleCommonErrors(res);
+    if (res.status !== 200) {
+      throw new Error(`读取云端文件失败（HTTP ${res.status}）`);
+    }
+    const data = JSON.parse(await res.text()) as {
+      sha: string;
+      content?: string;
+      encoding?: string;
+    };
+    let parsed: { content: string; version: string };
+    if (data.content && data.encoding === 'base64') {
+      parsed = { content: base64ToUtf8(data.content), version: data.sha };
+    } else {
+      const blobRes = await getHttpClient().request({
+        url: `${this.apiBase}/repos/${encodeURIComponent(this.cfg.owner)}/${encodeURIComponent(
+          this.cfg.repo
+        )}/git/blobs/${encodeURIComponent(data.sha)}`,
+        method: 'GET',
+        headers: this.headers(),
+      });
+      this.handleCommonErrors(blobRes);
+      if (blobRes.status !== 200) {
+        throw new Error(`读取云端大文件失败（HTTP ${blobRes.status}）`);
+      }
+      const blobData = JSON.parse(await blobRes.text()) as { content: string };
+      parsed = { content: base64ToUtf8(blobData.content), version: data.sha };
+    }
+
+    const etag = res.headers['etag'];
+    if (etag) {
+      githubEtagCache.set(this.remoteKey, {
+        ...cache,
+        foldersEtag: etag,
+        foldersData: parsed,
+      });
+    }
+    return parsed;
   }
 
   async writeFolders(
     content: string,
     expectedVersion: string | null
   ): Promise<{ version: string }> {
-    return this.writeJsonFile('folders.json', content, expectedVersion, 'InkTree sync folders');
+    const res = await this.writeJsonFile(
+      'folders.json',
+      content,
+      expectedVersion,
+      'InkTree sync folders'
+    );
+    const cache = githubEtagCache.get(this.remoteKey);
+    if (cache) {
+      delete cache.foldersEtag;
+      delete cache.foldersData;
+    }
+    return res;
   }
 
   async readAsset(hash: string, mimeType?: string): Promise<Uint8Array | null> {

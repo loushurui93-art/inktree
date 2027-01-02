@@ -3,6 +3,7 @@ import { CheckSquare, ExternalLink, FileText, Square } from 'lucide-react';
 import type { LayoutNode } from '../core/mindMapLayout';
 import type { NodeImageRef } from '../types/document';
 import { sanitizeSafeUrl } from '../core/urlSafety';
+import { openExternalUrl } from '../tauri/bridge';
 import { ProgressRing } from './ProgressRing';
 import { ImageThumb } from './ImageThumb';
 
@@ -246,7 +247,11 @@ export function MindMapNodeCard({
             href={safeLinkUrl}
             target="_blank"
             rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void openExternalUrl(safeLinkUrl);
+            }}
             className="mt-0.5 shrink-0 text-[var(--accent)] hover:opacity-80"
             title={safeLinkUrl}
             aria-label="打开超链接"

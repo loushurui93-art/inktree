@@ -60,6 +60,17 @@ export default defineConfig({
         ]
       : []),
   ],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ['react', 'react-dom'],
+          icons: ['lucide-react'],
+          state: ['zustand', 'idb'],
+        },
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,

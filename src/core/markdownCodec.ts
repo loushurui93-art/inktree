@@ -1,4 +1,4 @@
-import type { MindMapDocument, MindNode, PriorityLevel, ProgressValue } from '../types/document';
+import type { Folder, MindMapDocument, MindNode, PriorityLevel, ProgressValue } from '../types/document';
 import { createNode, generateId } from './treeOps';
 import { sanitizeSafeUrl } from './urlSafety';
 
@@ -244,4 +244,64 @@ function normalizeNode(node: Partial<MindNode>): MindNode {
     ...(node.collapsed ? { collapsed: true } : {}),
     children: Array.isArray(node.children) ? node.children.map(normalizeNode) : [],
   };
+}
+
+export interface WorkspaceBackup {
+  schema: 'inktree-workspace-backup';
+  version: 1;
+  exportedAt: number;
+  folders: Folder[];
+  documents: MindMapDocument[];
+}
+
+export function exportWorkspaceBackup(
+  folders: Folder[],
+  documents: MindMapDocument[]
+): string {
+  const payload: WorkspaceBackup = {
+    schema: 'inktree-workspace-backup',
+    version: 1,
+    exportedAt: Date.now(),
+    folders,
+    documents,
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function tryParseWorkspaceBackup(raw: string): WorkspaceBackup | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<WorkspaceBackup>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.schema !== 'inktree-workspace-backup' ||
+      !Array.isArray(parsed.documents)
+    ) {
+      return null;
+    }
+    const now = Date.now();
+    const folders: Folder[] = Array.isArray(parsed.folders)
+      ? parsed.folders
+          .filter((f): f is Folder => Boolean(f && typeof f === 'object' && typeof f.id === 'string'))
+          .map((f) => ({
+            id: f.id,
+            name: typeof f.name === 'string' && f.name.trim() ? f.name : '未命名文件夹',
+            createdAt: typeof f.createdAt === 'number' ? f.createdAt : now,
+            updatedAt: typeof f.updatedAt === 'number' ? f.updatedAt : now,
+            deletedAt: typeof f.deletedAt === 'number' ? f.deletedAt : null,
+          }))
+      : [];
+    const documents: MindMapDocument[] = parsed.documents
+      .filter((d) => Boolean(d && typeof d === 'object' && d.root && typeof d.root === 'object'))
+      .map((d) => importFromJson(JSON.stringify(d)));
+    return {
+      schema: 'inktree-workspace-backup',
+      version: 1,
+      exportedAt: typeof parsed.exportedAt === 'number' ? parsed.exportedAt : now,
+      folders,
+      documents,
+    };
+  } catch {
+    return null;
+  }
 }

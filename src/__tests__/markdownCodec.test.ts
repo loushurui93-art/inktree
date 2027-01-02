@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { exportToJson, exportToMarkdown, importFromJson, importFromMarkdown } from '../core/markdownCodec';
+import {
+  exportToJson,
+  exportToMarkdown,
+  exportWorkspaceBackup,
+  importFromJson,
+  importFromMarkdown,
+  tryParseWorkspaceBackup,
+} from '../core/markdownCodec';
 
 describe('markdownCodec', () => {
   it('round-trips hierarchy, todos, tags, links, and Chinese notes', () => {
@@ -48,5 +55,23 @@ describe('markdownCodec', () => {
     const parsed = importFromJson(json);
     expect(parsed.id).toBe(doc.id);
     expect(parsed.root.children[0].children[0].text).toBe('孙节点 B');
+  });
+
+  it('round-trips workspace backup and strips unsafe URLs', () => {
+    const doc = importFromMarkdown('# 备份测试\n- 节点一');
+    doc.root.children[0].link = { url: 'javascript:alert(1)', label: '危险链接' };
+    const folders = [
+      { id: 'f1', name: '工作', createdAt: 100, updatedAt: 200, deletedAt: null },
+    ];
+    const json = exportWorkspaceBackup(folders, [doc]);
+    const parsed = tryParseWorkspaceBackup(json);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.folders).toHaveLength(1);
+    expect(parsed?.folders[0].name).toBe('工作');
+    expect(parsed?.documents).toHaveLength(1);
+    expect(parsed?.documents[0].root.children[0].link).toBeUndefined();
+
+    // Non-backup single doc returns null
+    expect(tryParseWorkspaceBackup(exportToJson(doc))).toBeNull();
   });
 });

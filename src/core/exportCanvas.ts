@@ -215,7 +215,37 @@ export function triggerDownload(blob: Blob, filename: string): void {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+export async function saveOrShareFile(blob: Blob, filename: string): Promise<boolean> {
+  const isMobileTouch =
+    typeof navigator !== 'undefined' &&
+    (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.maxTouchPoints > 1 && typeof window !== 'undefined' && window.innerWidth < 1024));
+
+  if (
+    isMobileTouch &&
+    typeof File !== 'undefined' &&
+    typeof navigator.canShare === 'function' &&
+    typeof navigator.share === 'function'
+  ) {
+    try {
+      const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: filename });
+        return true;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return false;
+      }
+      // Fall through to standard download fallback
+    }
+  }
+
+  triggerDownload(blob, filename);
+  return true;
 }
 
 export async function exportSvgAsPng(
@@ -223,7 +253,7 @@ export async function exportSvgAsPng(
   width: number,
   height: number,
   filename: string
-): Promise<void> {
+): Promise<boolean> {
   const scale = Math.min(2, 4096 / Math.max(width, height));
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(width * scale));
@@ -248,7 +278,7 @@ export async function exportSvgAsPng(
       canvas.toBlob(resolve, 'image/png')
     );
     if (!pngBlob) throw new Error('生成 PNG 文件失败');
-    triggerDownload(pngBlob, filename);
+    return await saveOrShareFile(pngBlob, filename);
   } finally {
     URL.revokeObjectURL(url);
   }

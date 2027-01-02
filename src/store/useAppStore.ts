@@ -15,7 +15,9 @@ import {
   collectAssetHashes,
   createDocument,
   deleteNode,
+  findMatchingNodeIds,
   findNode,
+  findNodePath,
   generateId,
   indentNode,
   insertChild,
@@ -28,6 +30,7 @@ import {
   toggleCollapse,
   updateNode,
 } from '../core/treeOps';
+import type { WorkspaceBackup } from '../core/markdownCodec';
 import { processImageFile } from '../core/imageProcessor';
 import {
   deleteDocumentHard,
@@ -188,6 +191,11 @@ export interface AppState {
   toasts: ToastItem[];
   assetVersion: number;
   historyByDoc: Record<string, HistoryStack>;
+  docSearchOpen: boolean;
+  docSearchQuery: string;
+  docSearchMatchIds: string[];
+  docSearchIndex: number;
+  revealTick: number;
 
   // Lifecycle
   initApp: () => Promise<void>;
@@ -199,6 +207,11 @@ export interface AppState {
   setExportModalOpen: (open: boolean) => void;
   setLightboxAsset: (asset: NodeImageRef | null) => void;
   setSearchQuery: (q: string) => void;
+  openDocSearch: () => void;
+  closeDocSearch: () => void;
+  setDocSearchQuery: (q: string) => void;
+  stepDocSearch: (dir: 1 | -1) => void;
+  revealNode: (nodeId: string) => void;
   setFilter: (mode: SidebarFilterMode, folderId?: string | null) => void;
   pushToast: (message: string, tone?: ToastItem['tone']) => void;
   dismissToast: (id: string) => void;
@@ -207,6 +220,7 @@ export interface AppState {
   selectDocument: (id: string) => void;
   createNewDocument: (title?: string, folderId?: string | null) => Promise<MindMapDocument>;
   importDocument: (doc: MindMapDocument) => Promise<void>;
+  importWorkspaceBackup: (backup: WorkspaceBackup) => Promise<void>;
   renameDocument: (id: string, title: string) => Promise<void>;
   togglePinDocument: (id: string) => Promise<void>;
   moveDocumentToFolder: (id: string, folderId: string | null) => Promise<void>;
@@ -360,6 +374,11 @@ export const useAppStore = create<AppState>((set, get) => {
     toasts: [],
     assetVersion: 0,
     historyByDoc: {},
+    docSearchOpen: false,
+    docSearchQuery: '',
+    docSearchMatchIds: [],
+    docSearchIndex: 0,
+    revealTick: 0,
 
     initApp: async () => {
       if (get().initialized) return;
@@ -478,6 +497,58 @@ export const useAppStore = create<AppState>((set, get) => {
     setExportModalOpen: (open) => set({ exportModalOpen: open }),
     setLightboxAsset: (asset) => set({ lightboxAsset: asset }),
     setSearchQuery: (q) => set({ searchQuery: q }),
+    openDocSearch: () => set({ docSearchOpen: true }),
+    closeDocSearch: () =>
+      set({ docSearchOpen: false, docSearchQuery: '', docSearchMatchIds: [], docSearchIndex: 0 }),
+    setDocSearchQuery: (q) => {
+      const state = get();
+      const doc = state.documents.find((d) => d.id === state.activeDocId && d.deletedAt === null);
+      if (!doc || !q.trim()) {
+        set({ docSearchQuery: q, docSearchMatchIds: [], docSearchIndex: 0 });
+        return;
+      }
+      const matchIds = findMatchingNodeIds(doc.root, q);
+      set({ docSearchQuery: q, docSearchMatchIds: matchIds, docSearchIndex: 0 });
+      if (matchIds.length > 0) {
+        get().revealNode(matchIds[0]);
+      }
+    },
+    stepDocSearch: (dir) => {
+      const { docSearchMatchIds, docSearchIndex } = get();
+      if (docSearchMatchIds.length === 0) return;
+      const nextIdx =
+        (docSearchIndex + dir + docSearchMatchIds.length) % docSearchMatchIds.length;
+      set({ docSearchIndex: nextIdx });
+      get().revealNode(docSearchMatchIds[nextIdx]);
+    },
+    revealNode: (nodeId) => {
+      const state = get();
+      const doc = state.documents.find((d) => d.id === state.activeDocId && d.deletedAt === null);
+      if (!doc) return;
+      const path = findNodePath(doc.root, nodeId);
+      if (path.length === 0) return;
+
+      // Expand any collapsed ancestors (UI-only reveal, does not pollute undo history or mark dirty)
+      const ancestorsToExpand = path.slice(0, -1).filter((n) => n.collapsed);
+      let nextDocs = state.documents;
+      if (ancestorsToExpand.length > 0) {
+        let nextRoot = doc.root;
+        for (const anc of ancestorsToExpand) {
+          nextRoot = updateNode(nextRoot, anc.id, (n) => ({ ...n, collapsed: false }));
+        }
+        nextDocs = state.documents.map((d) => (d.id === doc.id ? { ...d, root: nextRoot } : d));
+      }
+
+      const insideFocused =
+        !state.focusedNodeId || path.some((n) => n.id === state.focusedNodeId);
+
+      set({
+        documents: nextDocs,
+        focusedNodeId: insideFocused ? state.focusedNodeId : null,
+        selectedNodeId: nodeId,
+        revealTick: state.revealTick + 1,
+      });
+    },
     setFilter: (mode, folderId = null) => set({ filterMode: mode, selectedFolderId: folderId }),
 
     pushToast: (message, tone = 'info') => {
@@ -499,6 +570,10 @@ export const useAppStore = create<AppState>((set, get) => {
         editingNodeId: null,
         focusedNodeId: null,
         inspectorOpen: false,
+        docSearchOpen: false,
+        docSearchQuery: '',
+        docSearchMatchIds: [],
+        docSearchIndex: 0,
         sidebarOpen: typeof window !== 'undefined' && window.innerWidth >= 1024 ? get().sidebarOpen : false,
       });
       void saveLastActiveDocId(id);
@@ -549,6 +624,60 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
       void saveLastActiveDocId(cleanDoc.id);
       get().pushToast(`已导入「${cleanDoc.title}」`, 'success');
+      if (get().syncConfig.provider !== 'none') {
+        scheduleDebouncedSync(() => get().triggerSyncNow(true));
+      }
+    },
+
+    importWorkspaceBackup: async (backup) => {
+      const mergedFoldersMap = new Map<string, Folder>();
+      for (const f of get().folders) mergedFoldersMap.set(f.id, f);
+      let importedFoldersCount = 0;
+      for (const f of backup.folders) {
+        const existing = mergedFoldersMap.get(f.id);
+        if (!existing || f.updatedAt >= existing.updatedAt) {
+          mergedFoldersMap.set(f.id, f);
+          importedFoldersCount += 1;
+        }
+      }
+      const mergedFolders = Array.from(mergedFoldersMap.values()).sort(
+        (a, b) => a.createdAt - b.createdAt
+      );
+      await putFoldersBulk(mergedFolders);
+      if (importedFoldersCount > 0) await markFoldersDirty();
+
+      const mergedDocsMap = new Map<string, MindMapDocument>();
+      for (const d of get().documents) mergedDocsMap.set(d.id, d);
+      let importedDocsCount = 0;
+      for (const d of backup.documents) {
+        const existing = mergedDocsMap.get(d.id);
+        if (!existing || d.updatedAt >= existing.updatedAt) {
+          const cleanDoc: MindMapDocument = {
+            ...d,
+            updatedAt: Math.max(d.updatedAt, Date.now()),
+          };
+          await markDocDirtyAndSave(cleanDoc);
+          mergedDocsMap.set(cleanDoc.id, cleanDoc);
+          importedDocsCount += 1;
+        }
+      }
+      const mergedDocs = Array.from(mergedDocsMap.values());
+      const firstActive = mergedDocs.find((d) => d.deletedAt === null) ?? null;
+
+      set((s) => ({
+        folders: mergedFolders,
+        documents: mergedDocs,
+        activeDocId:
+          s.activeDocId && mergedDocs.some((d) => d.id === s.activeDocId && d.deletedAt === null)
+            ? s.activeDocId
+            : firstActive?.id ?? null,
+        selectedNodeId: firstActive?.root.id ?? s.selectedNodeId,
+        exportModalOpen: false,
+      }));
+      get().pushToast(
+        `已导入全库备份：${importedDocsCount} 篇导图、${importedFoldersCount} 个文件夹`,
+        'success'
+      );
       if (get().syncConfig.provider !== 'none') {
         scheduleDebouncedSync(() => get().triggerSyncNow(true));
       }

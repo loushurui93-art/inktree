@@ -12,6 +12,7 @@ import {
 import type { MindNode } from '../types/document';
 import { countDescendants } from '../core/treeOps';
 import { sanitizeSafeUrl } from '../core/urlSafety';
+import { openExternalUrl } from '../tauri/bridge';
 import { useAppStore } from '../store/useAppStore';
 import { ProgressRing } from './ProgressRing';
 import { ImageThumb } from './ImageThumb';
@@ -68,12 +69,35 @@ export function OutlineRow({
   const undo = useAppStore((s) => s.undo);
   const redo = useAppStore((s) => s.redo);
 
-  // Auto-resize textarea cleanly (including when a node promotes to focused root title)
+  // Auto-resize textarea cleanly on text changes AND container width changes (mobile/rotate/sidebar toggle)
   useEffect(() => {
     const el = inputRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.max(isRootRow ? 40 : 26, el.scrollHeight)}px`;
+
+    const resize = () => {
+      el.style.height = 'auto';
+      el.style.height = `${Math.max(isRootRow ? 40 : 26, el.scrollHeight)}px`;
+    };
+
+    resize();
+    let rafId = window.requestAnimationFrame(resize);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      let lastWidth = el.clientWidth;
+      const ro = new ResizeObserver(() => {
+        if (el.clientWidth === lastWidth) return;
+        lastWidth = el.clientWidth;
+        window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(resize);
+      });
+      ro.observe(el);
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        ro.disconnect();
+      };
+    }
+
+    return () => window.cancelAnimationFrame(rafId);
   }, [node.text, isRootRow, depth]);
 
   useEffect(() => {
@@ -315,7 +339,7 @@ export function OutlineRow({
             onChange={(e) => updateNodeText(node.id, e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            className={`flex-1 min-w-0 bg-transparent resize-none overflow-hidden focus:outline-none ${
+            className={`flex-1 min-w-0 bg-transparent resize-none overflow-hidden break-words whitespace-pre-wrap focus:outline-none ${
               isRootRow
                 ? 'font-serif-ink text-[26px] sm:text-[28px] font-semibold tracking-tight leading-[1.35] py-0.5 text-[var(--text-primary)]'
                 : depth === 1
@@ -356,7 +380,11 @@ export function OutlineRow({
                 href={safeLinkUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                onClick={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void openExternalUrl(safeLinkUrl);
+                }}
                 className="inline-flex items-center gap-1 text-[12.5px] text-[var(--accent)] hover:underline break-all"
               >
                 <ExternalLink className="w-3 h-3 shrink-0" />

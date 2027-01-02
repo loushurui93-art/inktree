@@ -3,6 +3,7 @@ import { ExternalLink, ImagePlus, Link2, Tag, Trash2, X } from 'lucide-react';
 import type { PriorityLevel, ProgressValue } from '../types/document';
 import { findNode } from '../core/treeOps';
 import { sanitizeSafeUrl } from '../core/urlSafety';
+import { openExternalUrl } from '../tauri/bridge';
 import { useAppStore } from '../store/useAppStore';
 import { ImageThumb } from './ImageThumb';
 
@@ -192,6 +193,10 @@ export function NodeDetailPanel() {
               href={safeLinkUrl}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalUrl(safeLinkUrl);
+              }}
               className="inline-flex items-center gap-1 text-[12px] text-[var(--accent)] hover:underline"
             >
               <ExternalLink className="w-3 h-3" />

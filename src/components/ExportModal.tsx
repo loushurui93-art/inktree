@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, FileCode2, FileImage, FileJson, FileText, Upload, X } from 'lucide-react';
+import { Archive, Download, FileCode2, FileImage, FileJson, FileText, Upload, X } from 'lucide-react';
 import { computeMindMapLayout } from '../core/mindMapLayout';
-import { exportToJson, exportToMarkdown, importFromJson, importFromMarkdown } from '../core/markdownCodec';
-import { buildStandaloneSvg, exportSvgAsPng, sanitizeFilename, triggerDownload } from '../core/exportCanvas';
+import {
+  exportToJson,
+  exportToMarkdown,
+  exportWorkspaceBackup,
+  importFromJson,
+  importFromMarkdown,
+  tryParseWorkspaceBackup,
+} from '../core/markdownCodec';
+import { buildStandaloneSvg, exportSvgAsPng, sanitizeFilename, saveOrShareFile } from '../core/exportCanvas';
 import { collectAssetRefs } from '../core/treeOps';
 import { useAppStore } from '../store/useAppStore';
 
@@ -18,11 +25,13 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 export function ExportModal() {
   const open = useAppStore((s) => s.exportModalOpen);
   const documents = useAppStore((s) => s.documents);
+  const folders = useAppStore((s) => s.folders);
   const activeDocId = useAppStore((s) => s.activeDocId);
   const resolvedTheme = useAppStore((s) => s.resolvedTheme);
 
   const setExportModalOpen = useAppStore((s) => s.setExportModalOpen);
   const importDocument = useAppStore((s) => s.importDocument);
+  const importWorkspaceBackup = useAppStore((s) => s.importWorkspaceBackup);
   const ensureAssetLocal = useAppStore((s) => s.ensureAssetLocal);
   const pushToast = useAppStore((s) => s.pushToast);
 
@@ -63,11 +72,11 @@ export function ExportModal() {
       const layout = computeMindMapLayout(activeDoc.root, activeDoc.layout);
       const dataUrls = await collectDataUrls();
       const { svg } = buildStandaloneSvg(activeDoc, layout, dataUrls, resolvedTheme);
-      triggerDownload(
+      const saved = await saveOrShareFile(
         new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }),
         `${sanitizeFilename(activeDoc.title)}.svg`
       );
-      pushToast('已导出 SVG 矢量图', 'success');
+      if (saved) pushToast('已导出 SVG 矢量图', 'success');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '导出失败', 'error');
     } finally {
@@ -82,8 +91,13 @@ export function ExportModal() {
       const layout = computeMindMapLayout(activeDoc.root, activeDoc.layout);
       const dataUrls = await collectDataUrls();
       const { svg, width, height } = buildStandaloneSvg(activeDoc, layout, dataUrls, resolvedTheme);
-      await exportSvgAsPng(svg, width, height, `${sanitizeFilename(activeDoc.title)}.png`);
-      pushToast('已导出高清 PNG 图片', 'success');
+      const saved = await exportSvgAsPng(
+        svg,
+        width,
+        height,
+        `${sanitizeFilename(activeDoc.title)}.png`
+      );
+      if (saved) pushToast('已导出高清 PNG 图片', 'success');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '导出 PNG 失败', 'error');
     } finally {
@@ -91,24 +105,34 @@ export function ExportModal() {
     }
   };
 
-  const handleExportMd = () => {
+  const handleExportMd = async () => {
     if (!activeDoc) return;
     const md = exportToMarkdown(activeDoc);
-    triggerDownload(
+    const saved = await saveOrShareFile(
       new Blob([md], { type: 'text/markdown;charset=utf-8' }),
       `${sanitizeFilename(activeDoc.title)}.md`
     );
-    pushToast('已导出 Markdown 文件', 'success');
+    if (saved) pushToast('已导出 Markdown 文件', 'success');
   };
 
-  const handleExportJson = () => {
+  const handleExportJson = async () => {
     if (!activeDoc) return;
     const json = exportToJson(activeDoc);
-    triggerDownload(
+    const saved = await saveOrShareFile(
       new Blob([json], { type: 'application/json;charset=utf-8' }),
       `${sanitizeFilename(activeDoc.title)}.json`
     );
-    pushToast('已导出 JSON 数据', 'success');
+    if (saved) pushToast('已导出 JSON 数据', 'success');
+  };
+
+  const handleExportWorkspace = async () => {
+    const json = exportWorkspaceBackup(folders, documents);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const saved = await saveOrShareFile(
+      new Blob([json], { type: 'application/json;charset=utf-8' }),
+      `inktree-backup-${dateStamp}.json`
+    );
+    if (saved) pushToast(`已导出全库备份（${documents.length} 篇导图）`, 'success');
   };
 
   const handleImportText = async () => {
@@ -122,8 +146,13 @@ export function ExportModal() {
     try {
       const text = await file.text();
       if (file.name.toLowerCase().endsWith('.json')) {
-        const doc = importFromJson(text);
-        await importDocument(doc);
+        const backup = tryParseWorkspaceBackup(text);
+        if (backup) {
+          await importWorkspaceBackup(backup);
+        } else {
+          const doc = importFromJson(text);
+          await importDocument(doc);
+        }
       } else {
         const baseName = file.name.replace(/\.(md|markdown|txt)$/i, '');
         const doc = importFromMarkdown(text, baseName || '导入的导图');
@@ -187,40 +216,52 @@ export function ExportModal() {
           </div>
 
           {tab === 'export' ? (
-            activeDoc ? (
-              <div className="grid grid-cols-2 gap-2.5">
-                <ExportButton
-                  icon={<FileImage className="w-5 h-5" />}
-                  title="PNG 高清图"
-                  desc="适合分享与演示"
-                  disabled={busy}
-                  onClick={() => void handleExportPng()}
-                />
-                <ExportButton
-                  icon={<FileCode2 className="w-5 h-5" />}
-                  title="SVG 矢量图"
-                  desc="无限缩放不失真"
-                  disabled={busy}
-                  onClick={() => void handleExportSvg()}
-                />
-                <ExportButton
-                  icon={<FileText className="w-5 h-5" />}
-                  title="Markdown"
-                  desc="兼容笔记软件"
-                  onClick={handleExportMd}
-                />
-                <ExportButton
-                  icon={<FileJson className="w-5 h-5" />}
-                  title="JSON 数据"
-                  desc="完整结构备份"
-                  onClick={handleExportJson}
-                />
-              </div>
-            ) : (
-              <p className="text-center text-[13px] text-[var(--text-muted)] py-6">
-                请先选择一篇导图
-              </p>
-            )
+            <div className="space-y-3">
+              {activeDoc ? (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <ExportButton
+                    icon={<FileImage className="w-5 h-5" />}
+                    title="PNG 高清图"
+                    desc="适合分享与演示"
+                    disabled={busy}
+                    onClick={() => void handleExportPng()}
+                  />
+                  <ExportButton
+                    icon={<FileCode2 className="w-5 h-5" />}
+                    title="SVG 矢量图"
+                    desc="无限缩放不失真"
+                    disabled={busy}
+                    onClick={() => void handleExportSvg()}
+                  />
+                  <ExportButton
+                    icon={<FileText className="w-5 h-5" />}
+                    title="Markdown"
+                    desc="兼容笔记软件"
+                    onClick={() => void handleExportMd()}
+                  />
+                  <ExportButton
+                    icon={<FileJson className="w-5 h-5" />}
+                    title="JSON 数据"
+                    desc="单篇结构备份"
+                    onClick={() => void handleExportJson()}
+                  />
+                </div>
+              ) : (
+                <p className="text-center text-[13px] text-[var(--text-muted)] py-4">
+                  当前未选择导图，可直接导出下方全库备份
+                </p>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleExportWorkspace()}
+                disabled={documents.length === 0}
+                className="w-full flex items-center justify-center gap-2 h-10 px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] hover:border-[var(--accent)] hover:bg-[var(--accent-tint)] disabled:opacity-45 text-[13px] font-medium text-[var(--text-primary)] ink-transition cursor-pointer"
+              >
+                <Archive className="w-4 h-4 text-[var(--accent)]" />
+                <span>备份全部文档与文件夹（JSON）</span>
+              </button>
+            </div>
           ) : (
             <div className="space-y-3">
               <div className="flex items-center justify-between">

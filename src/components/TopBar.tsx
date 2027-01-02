@@ -9,6 +9,7 @@ import {
   PanelLeft,
   Redo2,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   Undo2,
 } from 'lucide-react';
@@ -39,6 +40,9 @@ export function TopBar() {
   const renameDocument = useAppStore((s) => s.renameDocument);
   const setSyncModalOpen = useAppStore((s) => s.setSyncModalOpen);
   const setExportModalOpen = useAppStore((s) => s.setExportModalOpen);
+  const docSearchOpen = useAppStore((s) => s.docSearchOpen);
+  const openDocSearch = useAppStore((s) => s.openDocSearch);
+  const closeDocSearch = useAppStore((s) => s.closeDocSearch);
   const triggerSyncNow = useAppStore((s) => s.triggerSyncNow);
   const undo = useAppStore((s) => s.undo);
   const redo = useAppStore((s) => s.redo);
@@ -251,6 +255,19 @@ export function TopBar() {
               aria-label="重做"
             >
               <Redo2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => (docSearchOpen ? closeDocSearch() : openDocSearch())}
+              className={`p-2 rounded-md ink-transition cursor-pointer ${
+                docSearchOpen
+                  ? 'bg-[var(--accent-tint)] text-[var(--accent)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+              }`}
+              title="文档内搜索 (Ctrl+F)"
+              aria-label="文档内搜索"
+            >
+              <Search className="w-4 h-4" />
             </button>
             <button
               type="button"

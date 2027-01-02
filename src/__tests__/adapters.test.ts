@@ -1,13 +1,19 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { GithubSyncAdapter, inspectGithubToken, parseGithubRepoInput } from '../sync/githubAdapter';
+import {
+  clearGithubEtagCache,
+  GithubSyncAdapter,
+  inspectGithubToken,
+  parseGithubRepoInput,
+} from '../sync/githubAdapter';
 import { WebDavSyncAdapter } from '../sync/webdavAdapter';
 import { getHttpClient, setHttpClient, type HttpRequest, type HttpResponse } from '../sync/httpClient';
-import { SyncConflictError } from '../types/sync';
+import { SyncConflictError, SyncNetworkError } from '../types/sync';
 
 const originalClient = getHttpClient();
 
 afterEach(() => {
   setHttpClient(originalClient);
+  clearGithubEtagCache();
 });
 
 function mockResp(
@@ -201,5 +207,103 @@ describe('sync adapters', () => {
 
     expect(await adapter.listMaps()).toEqual([]);
     expect(await adapter.readFolders()).toBeNull();
+  });
+
+  it('GithubSyncAdapter caches listMaps and readFolders with ETag 304 and invalidates on write', async () => {
+    const sentIfNoneMatch: Array<string | undefined> = [];
+    let callIdx = 0;
+
+    setHttpClient({
+      async request(req: HttpRequest) {
+        if (req.method === 'GET' && req.url.includes('/contents/inktree/maps')) {
+          sentIfNoneMatch.push(req.headers?.['If-None-Match']);
+          callIdx += 1;
+          if (callIdx === 1) {
+            return mockResp(
+              200,
+              JSON.stringify([{ name: 'doc1.json', path: 'inktree/maps/doc1.json', sha: 'sha1', type: 'file' }]),
+              { etag: '"maps-etag-1"' }
+            );
+          }
+          if (callIdx === 2) {
+            return mockResp(304, '', { etag: '"maps-etag-1"' });
+          }
+          return mockResp(
+            200,
+            JSON.stringify([{ name: 'doc1.json', path: 'inktree/maps/doc1.json', sha: 'sha2', type: 'file' }]),
+            { etag: '"maps-etag-2"' }
+          );
+        }
+        if (req.method === 'PUT' && req.url.includes('/contents/inktree/maps/doc1.json')) {
+          return mockResp(200, JSON.stringify({ content: { sha: 'sha2' } }));
+        }
+        if (req.method === 'GET' && req.url.includes('/contents/inktree/folders.json')) {
+          if (req.headers?.['If-None-Match'] === '"fld-etag-1"') {
+            return mockResp(304, '', { etag: '"fld-etag-1"' });
+          }
+          return mockResp(
+            200,
+            JSON.stringify({ sha: 'fsha1', encoding: 'base64', content: btoa('[]') }),
+            { etag: '"fld-etag-1"' }
+          );
+        }
+        if (req.method === 'PUT' && req.url.includes('/contents/inktree/folders.json')) {
+          return mockResp(200, JSON.stringify({ content: { sha: 'fsha2' } }));
+        }
+        return mockResp(404);
+      },
+    });
+
+    const cfg = {
+      provider: 'github' as const,
+      owner: 'alice',
+      repo: 'inktree-data',
+      branch: 'main',
+      token: 'ghp_test',
+      basePath: 'inktree',
+    };
+
+    const a1 = new GithubSyncAdapter(cfg);
+    const list1 = await a1.listMaps();
+    expect(list1).toEqual([{ id: 'doc1', path: 'inktree/maps/doc1.json', version: 'sha1' }]);
+
+    // Fresh adapter instance reuses cached ETag & handles 304
+    const a2 = new GithubSyncAdapter(cfg);
+    const list2 = await a2.listMaps();
+    expect(list2).toEqual(list1);
+    expect(sentIfNoneMatch).toEqual([undefined, '"maps-etag-1"']);
+
+    // Writing invalidates maps cache
+    await a2.writeMap('doc1', '{}', 'sha1');
+    const list3 = await a2.listMaps();
+    expect(list3[0].version).toBe('sha2');
+    expect(sentIfNoneMatch[2]).toBeUndefined();
+
+    // Folders ETag 304 and invalidation
+    const f1 = await a2.readFolders();
+    const f2 = await a2.readFolders();
+    expect(f1).toEqual({ content: '[]', version: 'fsha1' });
+    expect(f2).toEqual(f1);
+    await a2.writeFolders('[]', 'fsha1');
+  });
+
+  it('defaultBrowserHttpClient aborts timed-out requests with SyncNetworkError', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = ((_: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const e = new Error('The operation was aborted.');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      })) as typeof fetch;
+
+    try {
+      await expect(
+        originalClient.request({ url: 'https://example.com/slow', method: 'GET', timeoutMs: 20 })
+      ).rejects.toBeInstanceOf(SyncNetworkError);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

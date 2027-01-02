@@ -1,5 +1,14 @@
-import { useMemo, useRef } from 'react';
-import { ChevronRight, Plus } from 'lucide-react';
+import { useEffect, useMemo, useRef } from 'react';
+import {
+  ArrowDown,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  ArrowUp,
+  ChevronRight,
+  Plus,
+  SlidersHorizontal,
+  Undo2,
+} from 'lucide-react';
 import { findNodePath, flattenVisibleNodes } from '../core/treeOps';
 import { useAppStore } from '../store/useAppStore';
 import { OutlineRow } from './OutlineRow';
@@ -10,14 +19,30 @@ export function OutlineView() {
   const focusedNodeId = useAppStore((s) => s.focusedNodeId);
   const selectedNodeId = useAppStore((s) => s.selectedNodeId);
   const editingNodeId = useAppStore((s) => s.editingNodeId);
+  const revealTick = useAppStore((s) => s.revealTick);
 
   const setFocusedNodeId = useAppStore((s) => s.setFocusedNodeId);
   const addChildNode = useAppStore((s) => s.addChildNode);
   const reparent = useAppStore((s) => s.reparent);
   const setEditingNodeId = useAppStore((s) => s.setEditingNodeId);
+  const indent = useAppStore((s) => s.indent);
+  const outdent = useAppStore((s) => s.outdent);
+  const moveUp = useAppStore((s) => s.moveUp);
+  const moveDown = useAppStore((s) => s.moveDown);
+  const setInspectorOpen = useAppStore((s) => s.setInspectorOpen);
+  const undo = useAppStore((s) => s.undo);
+  const historyByDoc = useAppStore((s) => s.historyByDoc);
 
   const draggedNodeIdRef = useRef<string | null>(null);
   const activeDoc = documents.find((d) => d.id === activeDocId) ?? null;
+
+  useEffect(() => {
+    if (revealTick <= 0 || !selectedNodeId) return;
+    const el = document.querySelector(`[data-node-id="${selectedNodeId}"]`);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [revealTick, selectedNodeId]);
 
   const visibleRows = useMemo(() => {
     if (!activeDoc) return [];
@@ -108,9 +133,113 @@ export function OutlineView() {
 
         {/* Subtle keyboard hint footer */}
         <p className="mt-10 ml-10 hidden sm:block text-[12px] text-[var(--text-muted)]">
-          Enter 新建同级 · Tab 缩进 · Shift+Tab 提升 · 点击圆点聚焦分支 · Ctrl+V 粘贴插图
+          Enter 新建同级 · Tab 缩进 · Shift+Tab 提升 · 点击圆点聚焦分支 · Ctrl+V 粘贴插图 · Ctrl+F 搜索
         </p>
       </div>
+
+      {/* Floating touch toolbar for mobile/tablet Outline editing */}
+      {selectedNodeId && (
+        <div
+          className="md:hidden fixed bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-24px)] overflow-x-auto flex items-center gap-0.5 px-2 py-1.5 rounded-full bg-[var(--bg-surface)]/95 backdrop-blur border border-[var(--border-strong)] shadow-[var(--shadow-float)] safe-bottom"
+          role="toolbar"
+          aria-label="大纲快捷操作"
+        >
+          {(() => {
+            const isRootSelected =
+              selectedNodeId === activeDoc.root.id || selectedNodeId === focusedNodeId;
+            const canUndoNow = Boolean((historyByDoc[activeDoc.id]?.past.length ?? 0) > 0);
+            const btnCls =
+              'inline-flex flex-col items-center justify-center gap-0.5 min-w-[42px] h-9 px-1.5 rounded-full text-[10px] font-medium text-[var(--text-secondary)] active:bg-[var(--accent-tint)] active:text-[var(--accent)] disabled:opacity-35 disabled:pointer-events-none shrink-0 cursor-pointer';
+            return (
+              <>
+                <button
+                  type="button"
+                  disabled={isRootSelected}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => outdent(selectedNodeId)}
+                  className={btnCls}
+                  title="提升层级"
+                  aria-label="提升层级"
+                >
+                  <ArrowLeftToLine className="w-3.5 h-3.5" />
+                  <span>提升</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRootSelected}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => indent(selectedNodeId)}
+                  className={btnCls}
+                  title="缩进为子节点"
+                  aria-label="缩进"
+                >
+                  <ArrowRightToLine className="w-3.5 h-3.5" />
+                  <span>缩进</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRootSelected}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => moveUp(selectedNodeId)}
+                  className={btnCls}
+                  title="上移"
+                  aria-label="上移"
+                >
+                  <ArrowUp className="w-3.5 h-3.5" />
+                  <span>上移</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRootSelected}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => moveDown(selectedNodeId)}
+                  className={btnCls}
+                  title="下移"
+                  aria-label="下移"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                  <span>下移</span>
+                </button>
+                <span className="w-px h-5 bg-[var(--border-hairline)] mx-0.5 shrink-0" />
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => addChildNode(selectedNodeId, '')}
+                  className={`${btnCls} text-[var(--accent)]`}
+                  title="添加子节点"
+                  aria-label="添加子节点"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>子项</span>
+                </button>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setInspectorOpen(true)}
+                  className={btnCls}
+                  title="节点属性"
+                  aria-label="节点属性"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>属性</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canUndoNow}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => undo()}
+                  className={btnCls}
+                  title="撤销"
+                  aria-label="撤销"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  <span>撤销</span>
+                </button>
+              </>
+            );
+          })()}
+        </div>
+      )}
     </div>
   );
 }

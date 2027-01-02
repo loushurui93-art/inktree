@@ -3,6 +3,7 @@ import {
   createDocument,
   createNode,
   deleteNode,
+  findMatchingNodeIds,
   findNode,
   findNodePath,
   flattenVisibleNodes,
@@ -90,5 +91,26 @@ describe('treeOps', () => {
     doc.root = root;
     expect(searchDocumentMatch(doc, '调研')).toBe(true);
     expect(searchDocumentMatch(doc, '不存在的关键词')).toBe(false);
+  });
+
+  it('findMatchingNodeIds returns matching ids in DFS order across text, note, tags, and link labels', () => {
+    let root = createNode('根主题', 'r');
+    const a = insertChild(root, 'r', '模块 Alpha');
+    const b = insertChild(a.root, a.newNodeId, '子节点');
+    const c = insertChild(b.root, 'r', '其他节点');
+    root = c.root;
+    root.children[0].children[0].note = '包含关键字 alpha-note';
+    root.children[1].tags = ['ALPHA'];
+    const d = insertChild(root, 'r', '纯文本');
+    root = d.root;
+    root.children[2].link = { url: 'https://example.com', label: 'Alpha 参考' };
+
+    expect(findMatchingNodeIds(root, 'alpha')).toEqual([
+      a.newNodeId,
+      b.newNodeId,
+      c.newNodeId,
+      d.newNodeId,
+    ]);
+    expect(findMatchingNodeIds(root, '   ')).toEqual([]);
   });
 });

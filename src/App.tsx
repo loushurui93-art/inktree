@@ -1,31 +1,63 @@
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { FilePlus2 } from 'lucide-react';
 import { useAppStore } from './store/useAppStore';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { OutlineView } from './components/OutlineView';
-import { MindMapView } from './components/MindMapView';
-import { NodeDetailPanel } from './components/NodeDetailPanel';
-import { SyncSettingsModal } from './components/SyncSettingsModal';
-import { ConflictModal } from './components/ConflictModal';
-import { ExportModal } from './components/ExportModal';
-import { ImageLightbox } from './components/ImageLightbox';
+import { DocSearchBar } from './components/DocSearchBar';
 import { ToastContainer } from './components/ToastContainer';
+
+const MindMapView = lazy(() =>
+  import('./components/MindMapView').then((m) => ({ default: m.MindMapView }))
+);
+const NodeDetailPanel = lazy(() =>
+  import('./components/NodeDetailPanel').then((m) => ({ default: m.NodeDetailPanel }))
+);
+const SyncSettingsModal = lazy(() =>
+  import('./components/SyncSettingsModal').then((m) => ({ default: m.SyncSettingsModal }))
+);
+const ConflictModal = lazy(() =>
+  import('./components/ConflictModal').then((m) => ({ default: m.ConflictModal }))
+);
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
+);
+const ImageLightbox = lazy(() =>
+  import('./components/ImageLightbox').then((m) => ({ default: m.ImageLightbox }))
+);
 
 export function App() {
   const initialized = useAppStore((s) => s.initialized);
   const documents = useAppStore((s) => s.documents);
   const activeDocId = useAppStore((s) => s.activeDocId);
   const activeView = useAppStore((s) => s.activeView);
+  const inspectorOpen = useAppStore((s) => s.inspectorOpen);
+  const syncModalOpen = useAppStore((s) => s.syncModalOpen);
+  const exportModalOpen = useAppStore((s) => s.exportModalOpen);
+  const lightboxAsset = useAppStore((s) => s.lightboxAsset);
+  const conflictCount = useAppStore((s) => s.conflicts.length);
 
   const initApp = useAppStore((s) => s.initApp);
   const createNewDocument = useAppStore((s) => s.createNewDocument);
+  const openDocSearch = useAppStore((s) => s.openDocSearch);
 
   useEffect(() => {
     void initApp();
   }, [initApp]);
 
   const activeDoc = documents.find((d) => d.id === activeDocId && d.deletedAt === null) ?? null;
+
+  useEffect(() => {
+    if (!activeDoc) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        openDocSearch();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeDoc, openDocSearch]);
 
   if (!initialized) {
     return (
@@ -42,11 +74,28 @@ export function App() {
       <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
         <TopBar />
 
-        <main className="flex-1 min-h-0 flex overflow-hidden">
+        <main className="relative flex-1 min-h-0 flex overflow-hidden">
+          <DocSearchBar />
           {activeDoc ? (
             <>
-              {activeView === 'outline' ? <OutlineView /> : <MindMapView />}
-              <NodeDetailPanel />
+              {activeView === 'outline' ? (
+                <OutlineView />
+              ) : (
+                <Suspense
+                  fallback={
+                    <div className="flex-1 flex items-center justify-center text-[13px] text-[var(--text-muted)]">
+                      正在加载导图视图…
+                    </div>
+                  }
+                >
+                  <MindMapView />
+                </Suspense>
+              )}
+              {inspectorOpen && (
+                <Suspense fallback={null}>
+                  <NodeDetailPanel />
+                </Suspense>
+              )}
             </>
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
@@ -69,10 +118,26 @@ export function App() {
         </main>
       </div>
 
-      <SyncSettingsModal />
-      <ConflictModal />
-      <ExportModal />
-      <ImageLightbox />
+      {syncModalOpen && (
+        <Suspense fallback={null}>
+          <SyncSettingsModal />
+        </Suspense>
+      )}
+      {conflictCount > 0 && (
+        <Suspense fallback={null}>
+          <ConflictModal />
+        </Suspense>
+      )}
+      {exportModalOpen && (
+        <Suspense fallback={null}>
+          <ExportModal />
+        </Suspense>
+      )}
+      {lightboxAsset && (
+        <Suspense fallback={null}>
+          <ImageLightbox />
+        </Suspense>
+      )}
       <ToastContainer />
     </div>
   );

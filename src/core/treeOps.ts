@@ -381,3 +381,20 @@ export function searchDocumentMatch(doc: MindMapDocument, query: string): boolea
   };
   return walk(doc.root);
 }
+
+export function findMatchingNodeIds(root: MindNode, query: string): string[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const matches: string[] = [];
+  const walk = (node: MindNode) => {
+    const hit =
+      node.text.toLowerCase().includes(q) ||
+      Boolean(node.note && node.note.toLowerCase().includes(q)) ||
+      Boolean(node.tags && node.tags.some((t) => t.toLowerCase().includes(q))) ||
+      Boolean(node.link?.label && node.link.label.toLowerCase().includes(q));
+    if (hit) matches.push(node.id);
+    for (const child of node.children) walk(child);
+  };
+  walk(root);
+  return matches;
+}

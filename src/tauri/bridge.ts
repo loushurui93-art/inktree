@@ -1,7 +1,7 @@
 import type { SyncConfig } from '../types/sync';
 import { SyncNetworkError } from '../types/sync';
 import { sanitizeSafeUrl } from '../core/urlSafety';
-import { setHttpClient, type HttpRequest, type HttpResponse } from '../sync/httpClient';
+import { DEFAULT_HTTP_TIMEOUT_MS, setHttpClient, type HttpRequest, type HttpResponse } from '../sync/httpClient';
 
 const STORE_FILENAME = 'inktree-credentials.json';
 const SYNC_CONFIG_KEY = 'syncConfig';
@@ -28,6 +28,9 @@ export async function initTauriBridge(): Promise<void> {
 
   setHttpClient({
     async request(req: HttpRequest): Promise<HttpResponse> {
+      const controller = new AbortController();
+      const timeoutMs = req.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+      const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
       try {
         let bodyInit: BodyInit | undefined;
         if (req.body instanceof Uint8Array) {
@@ -42,6 +45,8 @@ export async function initTauriBridge(): Promise<void> {
           method: req.method,
           headers: req.headers,
           body: bodyInit,
+          connectTimeout: Math.min(15_000, timeoutMs),
+          signal: controller.signal,
         });
 
         return {
@@ -52,8 +57,13 @@ export async function initTauriBridge(): Promise<void> {
           bytes: async () => new Uint8Array(await res.arrayBuffer()),
         };
       } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw new SyncNetworkError('原生网络请求超时，请检查网络或代理设置', false);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         throw new SyncNetworkError(`原生网络请求失败：${msg}`, false);
+      } finally {
+        globalThis.clearTimeout(timer);
       }
     },
   });

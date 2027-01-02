@@ -27,6 +27,7 @@ export function MindMapView() {
   const activeDocId = useAppStore((s) => s.activeDocId);
   const selectedNodeId = useAppStore((s) => s.selectedNodeId);
   const editingNodeId = useAppStore((s) => s.editingNodeId);
+  const revealTick = useAppStore((s) => s.revealTick);
 
   const setSelectedNodeId = useAppStore((s) => s.setSelectedNodeId);
   const setEditingNodeId = useAppStore((s) => s.setEditingNodeId);
@@ -97,6 +98,21 @@ export function MindMapView() {
       y: rect.height / 2 - centerY * nextScale,
     });
   }, [layoutResult]);
+
+  // Smoothly center viewport onto matched node when triggered by in-document search
+  useEffect(() => {
+    if (revealTick <= 0 || !selectedNodeId || !layoutResult || !containerRef.current) return;
+    const item = layoutResult.nodes.find((n) => n.node.id === selectedNodeId);
+    if (!item) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    setOffset({
+      x: rect.width / 2 - (item.x + item.width / 2) * scale,
+      y: rect.height / 2 - (item.y + item.height / 2) * scale,
+    });
+    // Only re-center when revealTick increments
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revealTick]);
 
   // Auto-fit once ResizeObserver has measured real card sizes on doc load / layout change
   const lastFitKeyRef = useRef<string>('');

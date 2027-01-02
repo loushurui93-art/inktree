@@ -1,5 +1,3 @@
-import QRCode from 'qrcode';
-import jsQR from 'jsqr';
 import type { SyncConfig } from '../types/sync';
 import { base64ToBytes, bytesToBase64, utf8ToBase64, base64ToUtf8 } from './base64';
 
@@ -29,8 +27,18 @@ function validateSyncConfigPayload(raw: unknown): SyncConfig {
     const branch = typeof obj.branch === 'string' && obj.branch.trim() ? obj.branch.trim() : 'main';
     const basePath =
       typeof obj.basePath === 'string' && obj.basePath.trim() ? obj.basePath.trim() : 'inktree';
+    const rawApiBase = typeof obj.apiBaseUrl === 'string' ? obj.apiBaseUrl.trim() : '';
+    const apiBaseUrl = /^https?:\/\//i.test(rawApiBase) ? rawApiBase : undefined;
     if (!token) throw new Error('GitHub 配置码缺少访问令牌');
-    return { provider: 'github', owner, repo, branch, token, basePath };
+    return {
+      provider: 'github',
+      owner,
+      repo,
+      branch,
+      token,
+      basePath,
+      ...(apiBaseUrl ? { apiBaseUrl } : {}),
+    };
   }
   if (obj.provider === 'webdav') {
     const url = typeof obj.url === 'string' ? obj.url.trim() : '';
@@ -166,6 +174,7 @@ export async function decodeSyncConfigCode(
 }
 
 export async function generateQrDataUrl(text: string): Promise<string> {
+  const { default: QRCode } = await import('qrcode');
   return QRCode.toDataURL(text, {
     width: 240,
     margin: 2,
@@ -198,6 +207,7 @@ export async function scanQrFromImageFile(file: File | Blob): Promise<string> {
     if (!ctx) throw new Error('浏览器不支持二维码识别');
     ctx.drawImage(img, 0, 0, width, height);
     const imageData = ctx.getImageData(0, 0, width, height);
+    const { default: jsQR } = await import('jsqr');
     const decoded = jsQR(imageData.data, width, height);
     if (!decoded?.data) {
       throw new Error('未在图片中识别到有效二维码');

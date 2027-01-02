@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import jsQR from 'jsqr';
 import {
   ArrowLeft,
   Camera,
@@ -121,6 +120,7 @@ export function SyncSettingsModal() {
   const [branch, setBranch] = useState('main');
   const [token, setToken] = useState('');
   const [basePath, setBasePath] = useState('inktree');
+  const [ghApiBase, setGhApiBase] = useState('');
   const [ghRepos, setGhRepos] = useState<GithubRepoOption[]>([]);
   const [detecting, setDetecting] = useState(false);
   const [creatingRepo, setCreatingRepo] = useState(false);
@@ -228,6 +228,7 @@ export function SyncSettingsModal() {
       setBranch(currentConfig.branch || 'main');
       setToken(currentConfig.token);
       setBasePath(currentConfig.basePath || 'inktree');
+      setGhApiBase(currentConfig.apiBaseUrl ?? '');
     } else if (currentConfig.provider === 'webdav') {
       setTab('webdav');
       setDavUrl(currentConfig.url || NUTSTORE_DEFAULT_URL);
@@ -274,6 +275,7 @@ export function SyncSettingsModal() {
         branch: branch.trim() || 'main',
         token: token.trim(),
         basePath: basePath.trim() || 'inktree',
+        ...(ghApiBase.trim() ? { apiBaseUrl: ghApiBase.trim() } : {}),
       };
     }
     return {
@@ -283,7 +285,7 @@ export function SyncSettingsModal() {
       password: davPass,
       proxyUrl: davProxy.trim() || undefined,
     };
-  }, [tab, owner, repo, repoInput, branch, token, basePath, davUrl, davUser, davPass, davProxy]);
+  }, [tab, owner, repo, repoInput, branch, token, basePath, ghApiBase, davUrl, davUser, davPass, davProxy]);
 
   // Generate QR & config code whenever export view is open
   useEffect(() => {
@@ -332,7 +334,7 @@ export function SyncSettingsModal() {
     }
     setDetecting(true);
     setTestResult(null);
-    const res = await inspectGithubToken(tk);
+    const res = await inspectGithubToken(tk, ghApiBase.trim() || undefined);
     setDetecting(false);
 
     if (res.username && !owner.trim()) {
@@ -356,7 +358,7 @@ export function SyncSettingsModal() {
     setCreatingRepo(true);
     setTestResult(null);
     const desiredName = (repo.trim() || 'inktree-data').replace(/[^A-Za-z0-9_.-]/g, '-');
-    const res = await createGithubSyncRepo(token, desiredName);
+    const res = await createGithubSyncRepo(token, desiredName, ghApiBase.trim() || undefined);
     setCreatingRepo(false);
     if (res.ok && res.repo) {
       setGhRepos((prev) => [res.repo!, ...prev.filter((r) => r.fullName !== res.repo!.fullName)]);
@@ -420,6 +422,7 @@ export function SyncSettingsModal() {
         setBranch(decoded.branch || 'main');
         setToken(decoded.token);
         setBasePath(decoded.basePath || 'inktree');
+        setGhApiBase(decoded.apiBaseUrl ?? '');
         setShowGhGuide(false);
       } else if (decoded.provider === 'webdav') {
         setTab('webdav');
@@ -459,6 +462,7 @@ export function SyncSettingsModal() {
         }
       }, 60);
 
+      const { default: jsQR } = await import('jsqr');
       const canvas = document.createElement('canvas');
       const ctx = canvas.getContext('2d');
       scanTimerRef.current = window.setInterval(() => {
@@ -585,7 +589,8 @@ export function SyncSettingsModal() {
         const prov = await autoProvisionGithubSyncRepo(
           poll.accessToken,
           'inktree-data',
-          targetBasePath
+          targetBasePath,
+          ghApiBase.trim() || undefined
         );
         if (sessionId !== deviceSessionRef.current) return;
 
@@ -1188,31 +1193,42 @@ export function SyncSettingsModal() {
                       <span>高级选项（用户名 / 分支 / 目录）</span>
                     </button>
                     {showGhAdvanced && (
-                      <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
-                        <Field label="GitHub 用户名">
+                      <div className="mt-2.5 space-y-2.5 p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          <Field label="GitHub 用户名">
+                            <input
+                              type="text"
+                              value={owner}
+                              onChange={(e) => setOwner(e.target.value)}
+                              placeholder="your-username"
+                              className={inputCls}
+                            />
+                          </Field>
+                          <Field label="分支">
+                            <input
+                              type="text"
+                              value={branch}
+                              onChange={(e) => setBranch(e.target.value)}
+                              placeholder="main"
+                              className={inputCls}
+                            />
+                          </Field>
+                          <Field label="同步目录">
+                            <input
+                              type="text"
+                              value={basePath}
+                              onChange={(e) => setBasePath(e.target.value)}
+                              placeholder="inktree"
+                              className={inputCls}
+                            />
+                          </Field>
+                        </div>
+                        <Field label="GitHub API 加速地址（可选，无梯子时填自建 Worker）">
                           <input
-                            type="text"
-                            value={owner}
-                            onChange={(e) => setOwner(e.target.value)}
-                            placeholder="your-username"
-                            className={inputCls}
-                          />
-                        </Field>
-                        <Field label="分支">
-                          <input
-                            type="text"
-                            value={branch}
-                            onChange={(e) => setBranch(e.target.value)}
-                            placeholder="main"
-                            className={inputCls}
-                          />
-                        </Field>
-                        <Field label="同步目录">
-                          <input
-                            type="text"
-                            value={basePath}
-                            onChange={(e) => setBasePath(e.target.value)}
-                            placeholder="inktree"
+                            type="url"
+                            value={ghApiBase}
+                            onChange={(e) => setGhApiBase(e.target.value)}
+                            placeholder="留空默认直连 https://api.github.com"
                             className={inputCls}
                           />
                         </Field>

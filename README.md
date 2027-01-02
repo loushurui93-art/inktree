@@ -6,7 +6,8 @@
 
 **极速打开、本地优先、自带云端（BYOC）的双视图大纲与思维导图**
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-2F5D50?style=flat-square)](https://github.com/loushurui93-art/inktree/releases/tag/v0.3.0)
+[![Version](https://img.shields.io/badge/version-v0.4.0-2F5D50?style=flat-square)](https://github.com/loushurui93-art/inktree/releases/tag/v0.4.0)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2F5D50?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20iPhone%20PWA-5CA690?style=flat-square)](#三端安装与快速开始)
 [![Stack](https://img.shields.io/badge/stack-React%2019%20%C2%B7%20TypeScript%20%C2%B7%20Tauri%202-3A5A50?style=flat-square)](#技术架构与本地开发构建)
 [![BYOC](https://img.shields.io/badge/BYOC-GitHub%20%7C%20WebDAV-2F5D50?style=flat-square)](#byoc-自带云端同步保姆级指引)
@@ -82,12 +83,12 @@
   - Markdown 备注、安全超链接（过滤危险协议）、彩色标签、待办勾选、进度圆环（`0%–100%`）、优先级（`P1–P3`）。
   - **节点插图**：支持 `Ctrl/Cmd+V` 粘贴或选图，客户端自动压缩为 WebP 并按内容哈希分离存储为 `assets/<sha256>.webp`，同一张图永不重复上传。
 - **文档管理与导入导出**
-  - 文件夹分类、文档置顶、全文实时搜索、回收站（软删除可恢复）。
-  - 支持导出 **PNG / SVG 图片、Markdown、JSON**，以及从 **Markdown / JSON** 导入重建导图。
+  - 文件夹分类、文档置顶、全文实时搜索、`Ctrl/Cmd+F` 文档内节点搜索与自动展开定位、回收站（软删除可恢复）。
+  - 支持导出 **PNG / SVG 图片、Markdown、JSON（单篇或全库备份）**，以及从 **Markdown / JSON（含全库备份还原）** 导入重建导图；移动端支持调用系统分享面板保存/发送。
 - **安全与可靠**
-  - 文本输入自动合并撤销栈（`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z`）并同步云端。
-  - 严格的三向对比同步引擎，检测到多端并发修改时弹出冲突选择框，杜绝静默覆盖。
-  - 切换不同云端仓库时自动重绑定元数据，防止误删本地文档。
+  - 文本输入自动合并撤销栈（`Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z`）并同步云端；大纲视图在手机/平板端配备底部悬浮触控编辑条（提升/缩进/上移/下移/子项/属性/撤销）。
+  - 严格的三向对比同步引擎，支持 GitHub ETag `304` 零额度轮询、HTTP 超时防卡死、SOCKS5 代理兼容以及多端并发冲突提示框。
+  - 切换不同云端仓库时自动重绑定元数据，防止误删本地文档；首屏按需懒加载拆分包体，冷启动更快。
 
 ---
 
@@ -95,8 +96,8 @@
 
 | 平台 | 获取方式 | 特点与说明 |
 | --- | --- | --- |
-| **Windows 10/11** | [下载 `InkTree_0.3.0_x64-setup.exe`](https://github.com/loushurui93-art/inktree/releases/tag/v0.3.0) | Tauri 2 原生客户端（约 3.9 MB），支持 **一键登录 GitHub 自动建库** 与 **坚果云直连（免跨域）** |
-| **Android 平板 / 手机** | [下载 `InkTree_v0.3.0_android-arm64.apk`](https://github.com/loushurui93-art/inktree/releases/tag/v0.3.0) | ARM64 原生安装包（约 20.7 MB），支持 **一键登录 GitHub 自动建库** 与 **坚果云直连** |
+| **Windows 10/11** | [下载 `InkTree_0.4.0_x64-setup.exe`](https://github.com/loushurui93-art/inktree/releases/tag/v0.4.0) | Tauri 2 原生客户端（支持 **SOCKS5 代理**、**一键登录 GitHub 自动建库** 与 **坚果云直连**） |
+| **Android 平板 / 手机** | [下载 `InkTree_v0.4.0_android-arm64.apk`](https://github.com/loushurui93-art/inktree/releases/tag/v0.4.0) | ARM64 原生安装包（固定正式签名支持无缝覆盖升级，支持 **一键登录** 与 **坚果云直连**） |
 | **iPhone / 任意浏览器** | 打开 [loushurui93-art.github.io/inktree](https://loushurui93-art.github.io/inktree/) | HTTPS PWA：在 iPhone **Safari** 打开 → 点击底部分享按钮 → **添加到主屏幕** 即可全屏离线使用 |
 
 > 提示：所有安装包均由 GitHub Actions 自动构建并发布在 [Releases 页面](https://github.com/loushurui93-art/inktree/releases)。
@@ -150,7 +151,7 @@ flowchart LR
    - **Permissions**：点击右上角 **`+ Add permissions`** → 勾选 **`Contents`** → 改为 **`Read and write`**（自动附带的 `Metadata: Read-only` 保持默认即可）。
 3. 复制生成的 `github_pat_...` 令牌，贴入墨纲第一步输入框，应用会自动识别仓库并填表，点击 **「保存并同步」** 即可。
 
-> 小贴士：弹窗内的 **「去建私有库」**、**「去生成令牌」**、**「去坚果云」** 等外链旁均配有 **「复制链接」** 按钮，方便粘贴到你已登录账号的浏览器中操作。
+> 小贴士：弹窗内的 **「去建私有库」**、**「去生成令牌」**、**「去坚果云」** 等外链旁均配有 **「复制链接」** 按钮，方便粘贴到你已登录账号的浏览器中操作；如无代理环境访问 GitHub 较慢，可参照 [`docs/cloudflare-worker-github-proxy.js`](docs/cloudflare-worker-github-proxy.js) 部署专属 Worker 并填入「高级选项 → GitHub API 加速地址」。
 
 ### 方案二：坚果云 / 通用 WebDAV
 
@@ -184,6 +185,7 @@ inktree/
 | `Alt+↑` / `Alt+↓` | 与上 / 下兄弟节点交换顺序 |
 | `↑` / `↓` | 在可见节点间移动焦点 |
 | `Backspace`（空节点） | 删除当前节点并聚焦上一节点 |
+| `Ctrl/Cmd+F` | 文档内搜索节点并自动展开定位 |
 | `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` | 撤销 / 重做（自动合并连续输入并触发云同步） |
 | `Ctrl/Cmd+V`（粘贴图片） | 自动压缩为 WebP 并作为插图添加到当前节点 |
 
