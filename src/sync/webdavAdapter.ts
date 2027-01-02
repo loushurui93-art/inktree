@@ -41,13 +41,28 @@ function findElementsByLocalName(parent: Element | Document, localName: string):
   return result;
 }
 
+const ensuredWebDavDirs = new Set<string>();
+const webdavFoldersEtagCache = new Map<
+  string,
+  { etag: string; data: { content: string; version: string } }
+>();
+
+export function clearWebDavCache(remoteKey?: string): void {
+  if (remoteKey) {
+    ensuredWebDavDirs.delete(remoteKey);
+    webdavFoldersEtagCache.delete(remoteKey);
+  } else {
+    ensuredWebDavDirs.clear();
+    webdavFoldersEtagCache.clear();
+  }
+}
+
 export class WebDavSyncAdapter implements SyncAdapter {
   public readonly remoteKey: string;
   private readonly cfg: WebDavSyncConfig;
   private readonly baseUrl: string;
   private readonly proxyUrl: string | null;
   private readonly authHeader: string;
-  private dirsEnsured = false;
 
   constructor(cfg: WebDavSyncConfig) {
     this.cfg = {
@@ -124,11 +139,11 @@ export class WebDavSyncAdapter implements SyncAdapter {
   }
 
   private async ensureDirs(): Promise<void> {
-    if (this.dirsEnsured) return;
+    if (ensuredWebDavDirs.has(this.remoteKey)) return;
     await this.mkcol('');
     await this.mkcol('maps');
     await this.mkcol('assets');
-    this.dirsEnsured = true;
+    ensuredWebDavDirs.add(this.remoteKey);
   }
 
   private async getLiveEtag(relPath: string): Promise<string | null> {
@@ -185,6 +200,7 @@ export class WebDavSyncAdapter implements SyncAdapter {
       body: '<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><getetag/><getlastmodified/></prop></propfind>',
     });
     if (res.status === 404) {
+      ensuredWebDavDirs.delete(this.remoteKey);
       await this.mkcol('maps');
       return [];
     }
@@ -271,6 +287,9 @@ export class WebDavSyncAdapter implements SyncAdapter {
     if (res.status === 409 || res.status === 412) {
       throw new SyncConflictError('WebDAV 写入冲突，云端存在更新版本');
     }
+    if (res.status === 404) {
+      ensuredWebDavDirs.delete(this.remoteKey);
+    }
     this.handleCommonErrors(res);
     if (res.status !== 200 && res.status !== 201 && res.status !== 204) {
       throw new Error(`写入 WebDAV 文件失败（HTTP ${res.status}）`);
@@ -307,14 +326,46 @@ export class WebDavSyncAdapter implements SyncAdapter {
   }
 
   async readFolders(): Promise<{ content: string; version: string } | null> {
-    return this.readJsonFile('folders.json');
+    const cached = webdavFoldersEtagCache.get(this.remoteKey);
+    const res = await getHttpClient().request({
+      url: this.resolveUrl('folders.json'),
+      method: 'GET',
+      headers: this.headers(cached?.etag ? { 'If-None-Match': cached.etag } : undefined),
+    });
+    if (res.status === 304 && cached) {
+      return cached.data;
+    }
+    if (res.status === 404) {
+      webdavFoldersEtagCache.delete(this.remoteKey);
+      return null;
+    }
+    if (res.status === 401 || res.status === 403) {
+      webdavFoldersEtagCache.delete(this.remoteKey);
+    }
+    this.handleCommonErrors(res);
+    if (res.status !== 200) {
+      throw new Error(`读取 WebDAV 文件失败（HTTP ${res.status}）`);
+    }
+    const content = await res.text();
+    const rawEtag = res.headers['etag'];
+    let version = cleanEtag(rawEtag);
+    if (!version) {
+      version = (await this.getLiveEtag('folders.json')) || String(Date.now());
+    }
+    const data = { content, version };
+    if (rawEtag) {
+      webdavFoldersEtagCache.set(this.remoteKey, { etag: rawEtag, data });
+    }
+    return data;
   }
 
   async writeFolders(
     content: string,
     expectedVersion: string | null
   ): Promise<{ version: string }> {
-    return this.writeJsonFile('folders.json', content, expectedVersion);
+    const saved = await this.writeJsonFile('folders.json', content, expectedVersion);
+    webdavFoldersEtagCache.delete(this.remoteKey);
+    return saved;
   }
 
   async readAsset(hash: string, mimeType?: string): Promise<Uint8Array | null> {

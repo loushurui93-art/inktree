@@ -19,6 +19,7 @@ export type GithubDevicePollResult =
   | { status: 'authorized'; accessToken: string; tokenType: string; scope: string }
   | { status: 'expired'; message: string }
   | { status: 'denied'; message: string }
+  | { status: 'network_error'; message: string }
   | { status: 'error'; message: string };
 
 export interface AutoBindGithubResult {
@@ -131,6 +132,10 @@ export async function pollGithubDeviceToken(
       }).toString(),
     });
 
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      return { status: 'network_error', message: `GitHub 服务暂时繁忙（HTTP ${res.status}），正在重试…` };
+    }
+
     const data = JSON.parse(await res.text()) as RawDeviceTokenPayload;
     if (data.access_token) {
       return {
@@ -168,6 +173,12 @@ export async function pollGithubDeviceToken(
         message: '授权请求被浏览器跨域拦截，请在桌面或安卓客户端中重试',
       };
     }
+    if (err instanceof SyncNetworkError) {
+      return {
+        status: 'network_error',
+        message: err.message || '网络波动，正在自动重试轮询…',
+      };
+    }
     return {
       status: 'error',
       message: err instanceof Error ? err.message : '轮询 GitHub 授权状态失败',
@@ -185,6 +196,9 @@ export async function autoProvisionGithubSyncRepo(
   const cleanRepoName = desiredRepoName.trim() || 'inktree-data';
   const cleanBasePath = basePath.trim() || 'inktree';
   const apiBase = apiBaseUrl.replace(/\/+$/, '');
+  const customApiBase =
+    apiBase && apiBase.toLowerCase() !== 'https://api.github.com' ? apiBase : undefined;
+  const apiOpt = customApiBase ? { apiBaseUrl: customApiBase } : {};
 
   if (!cleanToken) {
     return { ok: false, message: '缺少 GitHub 访问令牌' };
@@ -212,6 +226,7 @@ export async function autoProvisionGithubSyncRepo(
         branch: bestMatch.defaultBranch || 'main',
         token: cleanToken,
         basePath: cleanBasePath,
+        ...apiOpt,
       },
       message: `已登录 @${bestMatch.owner} 并自动绑定已有仓库 ${bestMatch.owner}/${bestMatch.name}`,
     };
@@ -240,6 +255,7 @@ export async function autoProvisionGithubSyncRepo(
             branch,
             token: cleanToken,
             basePath: cleanBasePath,
+            ...apiOpt,
           },
           message: `已登录 @${owner} 并自动绑定已有仓库 ${owner}/${repo}`,
         };
@@ -262,6 +278,7 @@ export async function autoProvisionGithubSyncRepo(
         branch: created.repo.defaultBranch || 'main',
         token: cleanToken,
         basePath: cleanBasePath,
+        ...apiOpt,
       },
       message: `已登录 @${created.repo.owner} 并自动创建私有仓库 ${created.repo.owner}/${created.repo.name}`,
     };

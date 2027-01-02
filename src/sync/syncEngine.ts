@@ -75,6 +75,24 @@ async function blobToUint8Array(blob: Blob): Promise<Uint8Array> {
   return new Uint8Array(buf);
 }
 
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  const count = Math.min(limit, items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: count }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+}
+
 async function uploadMissingAssets(
   adapter: SyncAdapter,
   port: SyncStorePort,
@@ -184,6 +202,8 @@ export async function runSyncCycle(
       ...metaById.keys(),
     ]);
 
+    const downloadTasks: Array<{ docId: string; localTitle?: string; kind: 'new' | 'update' }> = [];
+
     for (const docId of allDocIds) {
       const remoteMeta = remoteById.get(docId);
       const localDoc = localById.get(docId);
@@ -195,6 +215,21 @@ export async function runSyncCycle(
           ? rawMeta
           : undefined;
 
+      // Queue read-only downloads to run concurrently (3-wide pool)
+      if (remoteMeta && !localDoc) {
+        downloadTasks.push({ docId, kind: 'new' });
+        continue;
+      }
+      if (localDoc && remoteMeta) {
+        const remoteChanged =
+          !meta?.lastSyncedRemoteVersion || remoteMeta.version !== meta.lastSyncedRemoteVersion;
+        const localDirty = !meta || Boolean(meta.localDirty);
+        if (remoteChanged && !localDirty) {
+          downloadTasks.push({ docId, localTitle: localDoc.title, kind: 'update' });
+          continue;
+        }
+      }
+
       try {
         // Case A: Locally permanently purged on THIS remote -> delete remote copy
         if (!localDoc && meta?.localPurged) {
@@ -203,24 +238,6 @@ export async function runSyncCycle(
             result.deletedRemote += 1;
           }
           await port.deleteSyncMeta(docId);
-          continue;
-        }
-
-        // Case B: Only exists remotely (new doc from another device)
-        if (remoteMeta && !localDoc) {
-          const fetched = await adapter.readMap(docId);
-          if (!fetched) continue;
-          const remoteDoc = importFromJson(fetched.content);
-          remoteDoc.id = docId;
-          await port.putDocument(remoteDoc);
-          await port.putSyncMeta({
-            docId,
-            remoteKey,
-            lastSyncedRemoteVersion: fetched.version,
-            lastSyncedAt: Date.now(),
-            localDirty: false,
-          });
-          result.downloaded += 1;
           continue;
         }
 
@@ -375,6 +392,40 @@ export async function runSyncCycle(
         );
       }
     }
+
+    // Run queued read-only downloads with bounded concurrency (writes remain strictly sequential)
+    let fatalDownloadError: unknown = null;
+    await runWithConcurrency(downloadTasks, 3, async (task) => {
+      if (fatalDownloadError) return;
+      try {
+        const fetched = await adapter.readMap(task.docId);
+        if (!fetched) return;
+        const remoteDoc = importFromJson(fetched.content);
+        remoteDoc.id = task.docId;
+        await port.putDocument(remoteDoc);
+        await port.putSyncMeta({
+          docId: task.docId,
+          remoteKey,
+          lastSyncedRemoteVersion: fetched.version,
+          lastSyncedAt: Date.now(),
+          localDirty: false,
+        });
+        result.downloaded += 1;
+      } catch (err) {
+        if (
+          err instanceof SyncAuthError ||
+          err instanceof SyncRateLimitError ||
+          err instanceof SyncNetworkError
+        ) {
+          fatalDownloadError = err;
+          return;
+        }
+        result.errors.push(
+          `导图 ${task.localTitle ?? task.docId} 拉取异常：${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    });
+    if (fatalDownloadError) throw fatalDownloadError;
 
     return result;
   } catch (err) {

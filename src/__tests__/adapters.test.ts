@@ -5,7 +5,7 @@ import {
   inspectGithubToken,
   parseGithubRepoInput,
 } from '../sync/githubAdapter';
-import { WebDavSyncAdapter } from '../sync/webdavAdapter';
+import { clearWebDavCache, WebDavSyncAdapter } from '../sync/webdavAdapter';
 import { getHttpClient, setHttpClient, type HttpRequest, type HttpResponse } from '../sync/httpClient';
 import { SyncConflictError, SyncNetworkError } from '../types/sync';
 
@@ -14,6 +14,7 @@ const originalClient = getHttpClient();
 afterEach(() => {
   setHttpClient(originalClient);
   clearGithubEtagCache();
+  clearWebDavCache();
 });
 
 function mockResp(
@@ -300,8 +301,100 @@ describe('sync adapters', () => {
 
     try {
       await expect(
-        originalClient.request({ url: 'https://example.com/slow', method: 'GET', timeoutMs: 20 })
+        originalClient.request({
+          url: 'https://example.com/slow',
+          method: 'GET',
+          timeoutMs: 20,
+          retries: 0,
+        })
       ).rejects.toBeInstanceOf(SyncNetworkError);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('WebDavSyncAdapter caches ensured dirs across instances and supports folders ETag 304', async () => {
+    let mkcolCount = 0;
+    const sentIfNoneMatch: Array<string | undefined> = [];
+
+    setHttpClient({
+      async request(req: HttpRequest) {
+        if (req.method === 'MKCOL') {
+          mkcolCount += 1;
+          return mockResp(405);
+        }
+        if (req.method === 'PROPFIND') {
+          return mockResp(207, '<D:multistatus xmlns:D="DAV:"></D:multistatus>');
+        }
+        if (req.method === 'GET' && req.url.endsWith('/folders.json')) {
+          sentIfNoneMatch.push(req.headers?.['If-None-Match']);
+          if (req.headers?.['If-None-Match'] === '"dav-fld-1"') {
+            return mockResp(304, '', { etag: '"dav-fld-1"' });
+          }
+          return mockResp(200, '[]', { etag: '"dav-fld-1"' });
+        }
+        return mockResp(404);
+      },
+    });
+
+    const cfg = {
+      provider: 'webdav' as const,
+      url: 'https://dav.jianguoyun.com/dav/InkTreeTest',
+      username: 'u@example.com',
+      password: 'secret',
+    };
+
+    const a1 = new WebDavSyncAdapter(cfg);
+    await a1.listMaps();
+    expect(mkcolCount).toBe(3);
+
+    // Second fresh instance skips redundant MKCOL
+    const a2 = new WebDavSyncAdapter(cfg);
+    await a2.listMaps();
+    expect(mkcolCount).toBe(3);
+
+    const f1 = await a2.readFolders();
+    const f2 = await a2.readFolders();
+    expect(f1).toEqual({ content: '[]', version: 'dav-fld-1' });
+    expect(f2).toEqual(f1);
+    expect(sentIfNoneMatch).toEqual([undefined, '"dav-fld-1"']);
+  });
+
+  it('defaultBrowserHttpClient retries transient 503 on GET and does not retry 401 or POST', async () => {
+    const origFetch = globalThis.fetch;
+    let getAttempts = 0;
+    let authAttempts = 0;
+    let postAttempts = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/flaky')) {
+        getAttempts += 1;
+        return new Response('err', { status: getAttempts === 1 ? 503 : 200 });
+      }
+      if (url.includes('/unauth')) {
+        authAttempts += 1;
+        return new Response('no', { status: 401 });
+      }
+      if (init?.method === 'POST') {
+        postAttempts += 1;
+        return new Response('err', { status: 503 });
+      }
+      return new Response('ok', { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const r1 = await originalClient.request({ url: 'https://example.com/flaky', method: 'GET' });
+      expect(r1.status).toBe(200);
+      expect(getAttempts).toBe(2);
+
+      const r2 = await originalClient.request({ url: 'https://example.com/unauth', method: 'GET' });
+      expect(r2.status).toBe(401);
+      expect(authAttempts).toBe(1);
+
+      const r3 = await originalClient.request({ url: 'https://example.com/write', method: 'POST' });
+      expect(r3.status).toBe(503);
+      expect(postAttempts).toBe(1);
     } finally {
       globalThis.fetch = origFetch;
     }

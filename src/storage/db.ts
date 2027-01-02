@@ -95,6 +95,11 @@ export async function putFoldersBulk(folders: Folder[]): Promise<void> {
   await tx.done;
 }
 
+export async function getAllAssets(): Promise<StoredAsset[]> {
+  const db = await getDb();
+  return db.getAll('assets');
+}
+
 export async function getAsset(hash: string): Promise<StoredAsset | undefined> {
   const db = await getDb();
   return db.get('assets', hash);

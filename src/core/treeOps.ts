@@ -398,3 +398,136 @@ export function findMatchingNodeIds(root: MindNode, query: string): string[] {
   walk(root);
   return matches;
 }
+
+export interface NodeDiffSummary {
+  added: string[];
+  modified: string[];
+  removed: string[];
+}
+
+export function diffMindTrees(
+  remoteRoot: MindNode | null,
+  localRoot: MindNode
+): NodeDiffSummary {
+  const flattenMap = (root: MindNode): Map<string, MindNode> => {
+    const map = new Map<string, MindNode>();
+    const walk = (n: MindNode) => {
+      map.set(n.id, n);
+      for (const c of n.children) walk(c);
+    };
+    walk(root);
+    return map;
+  };
+
+  const localMap = flattenMap(localRoot);
+  if (!remoteRoot) {
+    return {
+      added: Array.from(localMap.values()).map((n) => n.text || '（空节点）'),
+      modified: [],
+      removed: [],
+    };
+  }
+  const remoteMap = flattenMap(remoteRoot);
+  const added: string[] = [];
+  const modified: string[] = [];
+  const removed: string[] = [];
+
+  for (const [id, lNode] of localMap.entries()) {
+    const rNode = remoteMap.get(id);
+    if (!rNode) {
+      added.push(lNode.text || '（空节点）');
+      continue;
+    }
+    const sig = (n: MindNode) =>
+      JSON.stringify({
+        text: n.text,
+        note: n.note ?? '',
+        todo: n.todo ?? '',
+        progress: n.progress ?? null,
+        priority: n.priority ?? null,
+        tags: n.tags ?? [],
+        link: n.link ?? null,
+        images: n.images?.map((i) => i.hash) ?? [],
+      });
+    if (sig(lNode) !== sig(rNode)) {
+      modified.push(lNode.text || rNode.text || '（空节点）');
+    }
+  }
+
+  for (const [id, rNode] of remoteMap.entries()) {
+    if (!localMap.has(id)) {
+      removed.push(rNode.text || '（空节点）');
+    }
+  }
+
+  return { added, modified, removed };
+}
+
+export function collectDocumentTags(root: MindNode): string[] {
+  const tags = new Set<string>();
+  const walk = (node: MindNode) => {
+    if (node.tags) {
+      for (const t of node.tags) {
+        if (t.trim()) tags.add(t.trim());
+      }
+    }
+    for (const c of node.children) walk(c);
+  };
+  walk(root);
+  return Array.from(tags);
+}
+
+export function hasAnyTodo(root: MindNode): boolean {
+  if (root.todo) return true;
+  return root.children.some(hasAnyTodo);
+}
+
+export function flattenFilteredNodes(
+  root: MindNode,
+  focusRootId: string | null | undefined,
+  filter: { onlyOpenTodo?: boolean; tag?: string | null }
+): FlattenedOutlineNode[] {
+  const onlyOpenTodo = Boolean(filter.onlyOpenTodo);
+  const tag = filter.tag?.trim() || null;
+  if (!onlyOpenTodo && !tag) {
+    return flattenVisibleNodes(root, focusRootId);
+  }
+
+  const startNode = focusRootId ? findNode(root, focusRootId) ?? root : root;
+  const matches = (node: MindNode): boolean => {
+    if (onlyOpenTodo && node.todo !== 'open') return false;
+    if (tag && !(node.tags && node.tags.includes(tag))) return false;
+    return true;
+  };
+
+  const result: FlattenedOutlineNode[] = [];
+  const keepIds = new Set<string>();
+  const mark = (node: MindNode, isStart: boolean): boolean => {
+    let descendantHit = false;
+    for (const c of node.children) {
+      if (mark(c, false)) descendantHit = true;
+    }
+    const selfHit = matches(node);
+    if (isStart || selfHit || descendantHit) {
+      keepIds.add(node.id);
+      return true;
+    }
+    return false;
+  };
+  mark(startNode, true);
+
+  const collect = (node: MindNode, depth: number, parentId: string | null) => {
+    if (!keepIds.has(node.id)) return;
+    result.push({
+      node,
+      depth,
+      parentId,
+      hasChildren: node.children.length > 0,
+    });
+    for (const child of node.children) {
+      collect(child, depth + 1, node.id);
+    }
+  };
+  collect(startNode, 0, null);
+  return result;
+}

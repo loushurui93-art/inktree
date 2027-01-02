@@ -246,17 +246,27 @@ function normalizeNode(node: Partial<MindNode>): MindNode {
   };
 }
 
+export interface EmbeddedBackupAsset {
+  hash: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  dataBase64: string;
+}
+
 export interface WorkspaceBackup {
   schema: 'inktree-workspace-backup';
   version: 1;
   exportedAt: number;
   folders: Folder[];
   documents: MindMapDocument[];
+  assets?: EmbeddedBackupAsset[];
 }
 
 export function exportWorkspaceBackup(
   folders: Folder[],
-  documents: MindMapDocument[]
+  documents: MindMapDocument[],
+  assets?: EmbeddedBackupAsset[]
 ): string {
   const payload: WorkspaceBackup = {
     schema: 'inktree-workspace-backup',
@@ -264,6 +274,7 @@ export function exportWorkspaceBackup(
     exportedAt: Date.now(),
     folders,
     documents,
+    ...(assets && assets.length > 0 ? { assets } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -294,12 +305,34 @@ export function tryParseWorkspaceBackup(raw: string): WorkspaceBackup | null {
     const documents: MindMapDocument[] = parsed.documents
       .filter((d) => Boolean(d && typeof d === 'object' && d.root && typeof d.root === 'object'))
       .map((d) => importFromJson(JSON.stringify(d)));
+    const assets: EmbeddedBackupAsset[] = Array.isArray(parsed.assets)
+      ? parsed.assets
+          .filter(
+            (a): a is EmbeddedBackupAsset =>
+              Boolean(
+                a &&
+                  typeof a === 'object' &&
+                  typeof a.hash === 'string' &&
+                  a.hash &&
+                  typeof a.dataBase64 === 'string' &&
+                  a.dataBase64
+              )
+          )
+          .map((a) => ({
+            hash: a.hash,
+            mimeType: typeof a.mimeType === 'string' && a.mimeType ? a.mimeType : 'image/webp',
+            width: typeof a.width === 'number' && a.width > 0 ? a.width : 800,
+            height: typeof a.height === 'number' && a.height > 0 ? a.height : 600,
+            dataBase64: a.dataBase64,
+          }))
+      : [];
     return {
       schema: 'inktree-workspace-backup',
       version: 1,
       exportedAt: typeof parsed.exportedAt === 'number' ? parsed.exportedAt : now,
       folders,
       documents,
+      ...(assets.length > 0 ? { assets } : {}),
     };
   } catch {
     return null;

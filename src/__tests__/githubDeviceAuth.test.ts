@@ -5,6 +5,7 @@ import {
   requestGithubDeviceCode,
 } from '../sync/githubDeviceAuth';
 import { getHttpClient, setHttpClient, type HttpRequest, type HttpResponse } from '../sync/httpClient';
+import { SyncNetworkError } from '../types/sync';
 
 const originalClient = getHttpClient();
 
@@ -224,5 +225,61 @@ describe('githubDeviceAuth', () => {
       token: 'gho_token',
       basePath: 'inktree',
     });
+  });
+
+  it('autoProvisionGithubSyncRepo preserves custom apiBaseUrl across returned config', async () => {
+    setHttpClient({
+      async request(req: HttpRequest) {
+        if (req.url.endsWith('/user')) {
+          return mockResp(200, JSON.stringify({ login: 'alice' }));
+        }
+        if (req.url.includes('/user/repos')) {
+          return mockResp(
+            200,
+            JSON.stringify([
+              {
+                name: 'inktree-data',
+                full_name: 'alice/inktree-data',
+                private: true,
+                default_branch: 'main',
+                size: 12,
+                owner: { login: 'alice' },
+                permissions: { push: true },
+              },
+            ])
+          );
+        }
+        return mockResp(404);
+      },
+    });
+
+    const res = await autoProvisionGithubSyncRepo(
+      'gho_token',
+      'inktree-data',
+      'inktree',
+      'https://gh-proxy.example.workers.dev'
+    );
+    expect(res.ok).toBe(true);
+    expect(res.config?.apiBaseUrl).toBe('https://gh-proxy.example.workers.dev');
+  });
+
+  it('pollGithubDeviceToken returns network_error on transient SyncNetworkError or 502/503', async () => {
+    setHttpClient({
+      async request() {
+        throw new SyncNetworkError('网络超时', false);
+      },
+    });
+    expect((await pollGithubDeviceToken('dev_123', 'Ov23liTestClient')).status).toBe(
+      'network_error'
+    );
+
+    setHttpClient({
+      async request() {
+        return mockResp(503, 'Service Unavailable');
+      },
+    });
+    expect((await pollGithubDeviceToken('dev_123', 'Ov23liTestClient')).status).toBe(
+      'network_error'
+    );
   });
 });

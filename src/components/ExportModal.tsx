@@ -8,9 +8,12 @@ import {
   importFromJson,
   importFromMarkdown,
   tryParseWorkspaceBackup,
+  type EmbeddedBackupAsset,
 } from '../core/markdownCodec';
 import { buildStandaloneSvg, exportSvgAsPng, sanitizeFilename, saveOrShareFile } from '../core/exportCanvas';
-import { collectAssetRefs } from '../core/treeOps';
+import { collectAssetHashes, collectAssetRefs } from '../core/treeOps';
+import { getAllAssets } from '../storage/db';
+import { bytesToBase64 } from '../sync/base64';
 import { useAppStore } from '../store/useAppStore';
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -38,6 +41,7 @@ export function ExportModal() {
   const [tab, setTab] = useState<'export' | 'import'>('export');
   const [mdText, setMdText] = useState('');
   const [busy, setBusy] = useState(false);
+  const [embedImages, setEmbedImages] = useState(true);
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -126,13 +130,60 @@ export function ExportModal() {
   };
 
   const handleExportWorkspace = async () => {
-    const json = exportWorkspaceBackup(folders, documents);
-    const dateStamp = new Date().toISOString().slice(0, 10);
-    const saved = await saveOrShareFile(
-      new Blob([json], { type: 'application/json;charset=utf-8' }),
-      `inktree-backup-${dateStamp}.json`
-    );
-    if (saved) pushToast(`已导出全库备份（${documents.length} 篇导图）`, 'success');
+    setBusy(true);
+    try {
+      let embeddedAssets: EmbeddedBackupAsset[] | undefined;
+      if (embedImages) {
+        const referencedHashes = new Set<string>();
+        for (const doc of documents) {
+          for (const h of collectAssetHashes(doc.root)) {
+            referencedHashes.add(h);
+          }
+        }
+        if (referencedHashes.size > 0) {
+          const allAssets = await getAllAssets();
+          const picked: EmbeddedBackupAsset[] = [];
+          for (const a of allAssets) {
+            if (!referencedHashes.has(a.hash)) continue;
+            const buf =
+              typeof a.blob.arrayBuffer === 'function'
+                ? await a.blob.arrayBuffer()
+                : await new Promise<ArrayBuffer>((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(reader.result as ArrayBuffer);
+                    reader.onerror = () => reject(reader.error ?? new Error('读取图片失败'));
+                    reader.readAsArrayBuffer(a.blob);
+                  });
+            picked.push({
+              hash: a.hash,
+              mimeType: a.mimeType || 'image/webp',
+              width: a.width,
+              height: a.height,
+              dataBase64: bytesToBase64(new Uint8Array(buf)),
+            });
+          }
+          if (picked.length > 0) embeddedAssets = picked;
+        }
+      }
+      const json = exportWorkspaceBackup(folders, documents, embeddedAssets);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const saved = await saveOrShareFile(
+        new Blob([json], { type: 'application/json;charset=utf-8' }),
+        `inktree-backup-${dateStamp}.json`
+      );
+      if (saved) {
+        pushToast(
+          embeddedAssets && embeddedAssets.length > 0
+            ? `已导出全库备份（${documents.length} 篇导图、${embeddedAssets.length} 张图片）`
+            : `已导出全库备份（${documents.length} 篇导图）`,
+          'success'
+        );
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '全库备份失败', 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleImportText = async () => {
@@ -252,10 +303,20 @@ export function ExportModal() {
                 </p>
               )}
 
+              <label className="flex items-center gap-2 px-1 text-[12px] text-[var(--text-secondary)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={embedImages}
+                  onChange={(e) => setEmbedImages(e.target.checked)}
+                  className="accent-[var(--accent)] w-3.5 h-3.5 rounded cursor-pointer"
+                />
+                <span>同时内嵌本地图片资源（完全离线迁移）</span>
+              </label>
+
               <button
                 type="button"
                 onClick={() => void handleExportWorkspace()}
-                disabled={documents.length === 0}
+                disabled={busy || documents.length === 0}
                 className="w-full flex items-center justify-center gap-2 h-10 px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] hover:border-[var(--accent)] hover:bg-[var(--accent-tint)] disabled:opacity-45 text-[13px] font-medium text-[var(--text-primary)] ink-transition cursor-pointer"
               >
                 <Archive className="w-4 h-4 text-[var(--accent)]" />

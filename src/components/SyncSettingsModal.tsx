@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   Camera,
   Check,
@@ -41,7 +42,14 @@ import {
   inspectSyncConfigCode,
   scanQrFromImageFile,
 } from '../sync/configShare';
-import { isTauriRuntime, openExternalUrl } from '../tauri/bridge';
+import {
+  getNativeProxyUrl,
+  isTauriRuntime,
+  loadNativeDesktopProxy,
+  openExternalUrl,
+  saveNativeDesktopProxy,
+} from '../tauri/bridge';
+import { getHttpClient } from '../sync/httpClient';
 import { useAppStore } from '../store/useAppStore';
 
 const NUTSTORE_DEFAULT_URL = 'https://dav.jianguoyun.com/dav/InkTree';
@@ -104,6 +112,8 @@ export function SyncSettingsModal() {
   const open = useAppStore((s) => s.syncModalOpen);
   const currentConfig = useAppStore((s) => s.syncConfig);
   const lastSyncTime = useAppStore((s) => s.lastSyncTime);
+  const syncStatus = useAppStore((s) => s.syncStatus);
+  const syncError = useAppStore((s) => s.syncError);
   const setSyncModalOpen = useAppStore((s) => s.setSyncModalOpen);
   const saveSyncConfigAndRun = useAppStore((s) => s.saveSyncConfigAndRun);
   const clearSyncConfig = useAppStore((s) => s.clearSyncConfig);
@@ -148,6 +158,8 @@ export function SyncSettingsModal() {
   // Shared UI state
   const [showSecret, setShowSecret] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [nativeProxyDraft, setNativeProxyDraft] = useState('');
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   // Cross-device Transfer state
@@ -215,6 +227,10 @@ export function SyncSettingsModal() {
     setShowGhAdvanced(false);
     setShowDavAdvanced(false);
     setShowManualGithub(!isNative || currentConfig.provider === 'github');
+    if (isNative) {
+      setNativeProxyDraft(getNativeProxyUrl() ?? '');
+      void loadNativeDesktopProxy().then((val) => setNativeProxyDraft(val ?? ''));
+    }
 
     if (currentConfig.provider === 'github') {
       setTab('github');
@@ -381,6 +397,9 @@ export function SyncSettingsModal() {
   const runConnectionTest = async (cfg: SyncConfig) => {
     setTesting(true);
     setTestResult(null);
+    if (isNative) {
+      await saveNativeDesktopProxy(nativeProxyDraft);
+    }
     const adapter = createSyncAdapter(cfg);
     if (!adapter) {
       setTesting(false);
@@ -391,7 +410,79 @@ export function SyncSettingsModal() {
     setTesting(false);
   };
 
+  const runNetworkDiagnostics = async () => {
+    setDiagnosing(true);
+    setTestResult(null);
+    if (isNative) {
+      await saveNativeDesktopProxy(nativeProxyDraft);
+    }
+    const started = performance.now();
+    const proxyHint = isNative
+      ? nativeProxyDraft.trim()
+        ? `当前代理：${nativeProxyDraft.trim()}`
+        : '当前代理：跟随系统环境'
+      : '当前模式：浏览器/PWA';
+    try {
+      if (tab === 'github') {
+        const base = (ghApiBase.trim() || 'https://api.github.com').replace(/\/+$/, '');
+        const res = await getHttpClient().request({
+          url: `${base}/zen`,
+          method: 'GET',
+          headers: { Accept: 'text/plain' },
+          timeoutMs: 12_000,
+          retries: 0,
+        });
+        const ms = Math.round(performance.now() - started);
+        if (res.status >= 200 && res.status < 400) {
+          setTestResult({
+            ok: true,
+            message: `网络诊断正常：GitHub API 响应 ${ms}ms（HTTP ${res.status}，${proxyHint}）`,
+          });
+        } else {
+          setTestResult({
+            ok: false,
+            message: `GitHub API 返回异常 HTTP ${res.status}（耗时 ${ms}ms，${proxyHint}）`,
+          });
+        }
+      } else {
+        const root = (davProxy.trim() || davUrl.trim() || NUTSTORE_DEFAULT_URL).replace(/\/+$/, '');
+        const res = await getHttpClient().request({
+          url: `${root}/`,
+          method: 'PROPFIND',
+          headers: { Depth: '0' },
+          timeoutMs: 12_000,
+          retries: 0,
+        });
+        const ms = Math.round(performance.now() - started);
+        if (res.status === 200 || res.status === 207 || res.status === 401 || res.status === 404) {
+          setTestResult({
+            ok: true,
+            message: `网络诊断正常：WebDAV 可达，响应 ${ms}ms（HTTP ${res.status}，${proxyHint}）`,
+          });
+        } else {
+          setTestResult({
+            ok: false,
+            message: `WebDAV 返回异常 HTTP ${res.status}（耗时 ${ms}ms，${proxyHint}）`,
+          });
+        }
+      }
+    } catch (err) {
+      const ms = Math.round(performance.now() - started);
+      setTestResult({
+        ok: false,
+        message: `网络诊断失败（耗时 ${ms}ms，${proxyHint}）：${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      });
+    } finally {
+      setDiagnosing(false);
+    }
+  };
+
   const handleSave = async () => {
+    if (isNative) {
+      await saveNativeDesktopProxy(nativeProxyDraft);
+    }
     const cfg = buildConfig();
     if (cfg.provider === 'github' && (!cfg.token || !cfg.owner || !cfg.repo)) {
       setTestResult({
@@ -555,6 +646,8 @@ export function SyncSettingsModal() {
         setRemainingSec(left);
       }, 1000);
 
+      let consecutiveNetErrors = 0;
+
       const pollOnce = async (delaySec: number) => {
         if (sessionId !== deviceSessionRef.current) return;
         if (Date.now() >= expiresAt) {
@@ -566,7 +659,23 @@ export function SyncSettingsModal() {
         const poll = await pollGithubDeviceToken(res.deviceCode);
         if (sessionId !== deviceSessionRef.current) return;
 
+        if (poll.status === 'network_error') {
+          consecutiveNetErrors += 1;
+          if (consecutiveNetErrors <= 3) {
+            setDeviceError(`网络短暂波动（第 ${consecutiveNetErrors}/3 次重试），请保持当前授权码…`);
+            pollTimeoutRef.current = window.setTimeout(() => {
+              void pollOnce(delaySec);
+            }, Math.max(delaySec, 5) * 1000);
+            return;
+          }
+          cancelDeviceFlow();
+          setDeviceError(`连续多次网络异常，已停止等待：${poll.message}`);
+          return;
+        }
+
+        consecutiveNetErrors = 0;
         if (poll.status === 'pending') {
+          setDeviceError(null);
           const nextDelay = poll.interval
             ? Math.max(delaySec + 5, poll.interval)
             : delaySec;
@@ -864,6 +973,16 @@ export function SyncSettingsModal() {
                   ? '墨纲不设中心化服务器，凭据仅保存在当前设备本地安全存储，数据直接读写你的个人云端。'
                   : '墨纲不设中心化服务器，凭据仅保存在当前设备浏览器本地，数据直接读写你的个人云端。'}
               </p>
+
+              {syncStatus === 'error' && syncError && (
+                <div className="flex items-start gap-2 p-3 rounded-lg border bg-[var(--semantic-danger-bg)] border-[var(--semantic-danger)] text-[var(--semantic-danger)] text-[12.5px]">
+                  <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-medium">上次同步失败原因</div>
+                    <div className="break-words">{syncError}</div>
+                  </div>
+                </div>
+              )}
 
               {/* Provider segmented control */}
               <div className="inline-flex w-full p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
@@ -1232,6 +1351,17 @@ export function SyncSettingsModal() {
                             className={inputCls}
                           />
                         </Field>
+                        {isNative && (
+                          <Field label="本机代理地址（仅当前桌面/平板生效，不写入二维码）">
+                            <input
+                              type="text"
+                              value={nativeProxyDraft}
+                              onChange={(e) => setNativeProxyDraft(e.target.value)}
+                              placeholder="如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897，留空跟随系统"
+                              className={inputCls}
+                            />
+                          </Field>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1351,6 +1481,17 @@ export function SyncSettingsModal() {
                             className={inputCls}
                           />
                         </Field>
+                        {isNative && (
+                          <Field label="本机代理地址（仅当前桌面/平板生效，不写入二维码）">
+                            <input
+                              type="text"
+                              value={nativeProxyDraft}
+                              onChange={(e) => setNativeProxyDraft(e.target.value)}
+                              placeholder="如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897，留空跟随系统"
+                              className={inputCls}
+                            />
+                          </Field>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1384,11 +1525,25 @@ export function SyncSettingsModal() {
               <button
                 type="button"
                 onClick={() => void runConnectionTest(buildConfig())}
-                disabled={testing}
+                disabled={testing || diagnosing}
                 className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50 ink-transition cursor-pointer"
               >
                 {testing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 测试连接
+              </button>
+              <button
+                type="button"
+                onClick={() => void runNetworkDiagnostics()}
+                disabled={diagnosing || testing}
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:border-[var(--accent)] disabled:opacity-50 ink-transition cursor-pointer"
+                title="测量云端接口连通性与往返延迟"
+              >
+                {diagnosing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Activity className="w-3.5 h-3.5" />
+                )}
+                网络诊断
               </button>
               {currentConfig.provider !== 'none' && (
                 <button

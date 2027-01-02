@@ -74,4 +74,27 @@ describe('markdownCodec', () => {
     // Non-backup single doc returns null
     expect(tryParseWorkspaceBackup(exportToJson(doc))).toBeNull();
   });
+
+  it('round-trips optional embedded assets in workspace backup', () => {
+    const doc = importFromMarkdown('# 带图备份\n- 节点');
+    const json = exportWorkspaceBackup([], [doc], [
+      {
+        hash: 'abc123',
+        mimeType: 'image/webp',
+        width: 320,
+        height: 240,
+        dataBase64: 'AAECAw==',
+      },
+    ]);
+    const parsed = tryParseWorkspaceBackup(json);
+    expect(parsed?.assets).toEqual([
+      {
+        hash: 'abc123',
+        mimeType: 'image/webp',
+        width: 320,
+        height: 240,
+        dataBase64: 'AAECAw==',
+      },
+    ]);
+  });
 });

@@ -3,9 +3,11 @@ import {
   createDocument,
   createNode,
   deleteNode,
+  diffMindTrees,
   findMatchingNodeIds,
   findNode,
   findNodePath,
+  flattenFilteredNodes,
   flattenVisibleNodes,
   indentNode,
   insertChild,
@@ -112,5 +114,58 @@ describe('treeOps', () => {
       d.newNodeId,
     ]);
     expect(findMatchingNodeIds(root, '   ')).toEqual([]);
+  });
+
+  it('diffMindTrees reports added, modified, and removed nodes accurately', () => {
+    const remote = createNode('根', 'r');
+    remote.children = [
+      { id: 'n1', text: '保持不变', children: [] },
+      { id: 'n2', text: '旧文本', children: [] },
+      { id: 'n3', text: '已删除节点', children: [] },
+    ];
+    const local = createNode('根', 'r');
+    local.children = [
+      { id: 'n1', text: '保持不变', children: [] },
+      { id: 'n2', text: '新文本', children: [] },
+      { id: 'n4', text: '新增节点', children: [] },
+    ];
+
+    expect(diffMindTrees(remote, local)).toEqual({
+      added: ['新增节点'],
+      modified: ['新文本'],
+      removed: ['已删除节点'],
+    });
+  });
+
+  it('flattenFilteredNodes keeps ancestors for matching open todos and tags', () => {
+    const root = createNode('项目', 'r');
+    root.children = [
+      {
+        id: 'p1',
+        text: '分组一',
+        collapsed: true,
+        children: [
+          { id: 'c1', text: '待办项', todo: 'open', tags: ['核心'], children: [] },
+          { id: 'c2', text: '已完成', todo: 'done', tags: ['核心'], children: [] },
+        ],
+      },
+      {
+        id: 'p2',
+        text: '分组二',
+        children: [],
+      },
+    ];
+
+    expect(flattenFilteredNodes(root, null, { onlyOpenTodo: true }).map((x) => x.node.id)).toEqual([
+      'r',
+      'p1',
+      'c1',
+    ]);
+    expect(flattenFilteredNodes(root, null, { tag: '核心' }).map((x) => x.node.id)).toEqual([
+      'r',
+      'p1',
+      'c1',
+      'c2',
+    ]);
   });
 });

@@ -1,15 +1,24 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeftToLine,
   ArrowRightToLine,
   ArrowUp,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  ListChecks,
   Plus,
   SlidersHorizontal,
   Undo2,
+  X,
 } from 'lucide-react';
-import { findNodePath, flattenVisibleNodes } from '../core/treeOps';
+import {
+  collectDocumentTags,
+  findNodePath,
+  flattenFilteredNodes,
+  hasAnyTodo,
+} from '../core/treeOps';
 import { useAppStore } from '../store/useAppStore';
 import { OutlineRow } from './OutlineRow';
 
@@ -30,11 +39,22 @@ export function OutlineView() {
   const moveUp = useAppStore((s) => s.moveUp);
   const moveDown = useAppStore((s) => s.moveDown);
   const setInspectorOpen = useAppStore((s) => s.setInspectorOpen);
+  const setAllNodesCollapsed = useAppStore((s) => s.setAllNodesCollapsed);
   const undo = useAppStore((s) => s.undo);
   const historyByDoc = useAppStore((s) => s.historyByDoc);
 
+  const [onlyOpenTodo, setOnlyOpenTodo] = useState(false);
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [allCollapsed, setAllCollapsed] = useState(false);
+
   const draggedNodeIdRef = useRef<string | null>(null);
   const activeDoc = documents.find((d) => d.id === activeDocId) ?? null;
+
+  useEffect(() => {
+    setOnlyOpenTodo(false);
+    setActiveTag(null);
+    setAllCollapsed(false);
+  }, [activeDocId]);
 
   useEffect(() => {
     if (revealTick <= 0 || !selectedNodeId) return;
@@ -44,10 +64,23 @@ export function OutlineView() {
     }
   }, [revealTick, selectedNodeId]);
 
+  const docTags = useMemo(
+    () => (activeDoc ? collectDocumentTags(activeDoc.root) : []),
+    [activeDoc]
+  );
+  const docHasTodos = useMemo(
+    () => (activeDoc ? hasAnyTodo(activeDoc.root) : false),
+    [activeDoc]
+  );
+  const hasFilter = onlyOpenTodo || Boolean(activeTag);
+
   const visibleRows = useMemo(() => {
     if (!activeDoc) return [];
-    return flattenVisibleNodes(activeDoc.root, focusedNodeId);
-  }, [activeDoc, focusedNodeId]);
+    return flattenFilteredNodes(activeDoc.root, focusedNodeId, {
+      onlyOpenTodo,
+      tag: activeTag,
+    });
+  }, [activeDoc, focusedNodeId, onlyOpenTodo, activeTag]);
 
   const breadcrumb = useMemo(() => {
     if (!activeDoc || !focusedNodeId || focusedNodeId === activeDoc.root.id) return [];
@@ -95,6 +128,76 @@ export function OutlineView() {
           </nav>
         )}
 
+        {/* Compact outline utility bar: fold all / open todo / tag chips */}
+        {(activeDoc.root.children.length > 0 || hasFilter) && (
+          <div className="flex flex-wrap items-center gap-1.5 mb-4 pl-2 sm:pl-6">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !allCollapsed;
+                setAllCollapsed(next);
+                setAllNodesCollapsed(next);
+              }}
+              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] ink-transition cursor-pointer whitespace-nowrap"
+              title={allCollapsed ? '展开全部节点' : '折叠全部节点'}
+            >
+              {allCollapsed ? (
+                <ChevronsUpDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronsDownUp className="w-3.5 h-3.5" />
+              )}
+              <span>{allCollapsed ? '全部展开' : '全部折叠'}</span>
+            </button>
+
+            {docHasTodos && (
+              <button
+                type="button"
+                onClick={() => setOnlyOpenTodo((v) => !v)}
+                className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-full border text-[12px] ink-transition cursor-pointer whitespace-nowrap ${
+                  onlyOpenTodo
+                    ? 'border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)] font-medium'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
+                }`}
+              >
+                <ListChecks className="w-3.5 h-3.5" />
+                <span>仅看未完成</span>
+              </button>
+            )}
+
+            {docTags.map((tag) => {
+              const selected = activeTag === tag;
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => setActiveTag(selected ? null : tag)}
+                  className={`inline-flex items-center h-7 px-2.5 rounded-full border text-[12px] ink-transition cursor-pointer whitespace-nowrap ${
+                    selected
+                      ? 'border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--accent)] font-medium'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
+                  }`}
+                >
+                  #{tag}
+                </button>
+              );
+            })}
+
+            {hasFilter && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOnlyOpenTodo(false);
+                  setActiveTag(null);
+                }}
+                className="inline-flex items-center gap-0.5 h-7 px-2 rounded-full text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer whitespace-nowrap"
+              >
+                <X className="w-3 h-3" />
+                <span>清除筛选</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Outline rows */}
         <div className="space-y-0.5">
           {visibleRows.map((row, idx) => (
@@ -120,6 +223,22 @@ export function OutlineView() {
             />
           ))}
         </div>
+
+        {hasFilter && visibleRows.length <= 1 && (
+          <div className="mt-6 ml-10 flex items-center gap-3 text-[13px] text-[var(--text-muted)]">
+            <span>当前筛选条件下无匹配节点</span>
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyOpenTodo(false);
+                setActiveTag(null);
+              }}
+              className="text-[var(--accent)] hover:underline cursor-pointer"
+            >
+              清除筛选
+            </button>
+          </div>
+        )}
 
         {/* Add item button at end */}
         <button

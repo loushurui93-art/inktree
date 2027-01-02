@@ -31,6 +31,7 @@ import {
   updateNode,
 } from '../core/treeOps';
 import type { WorkspaceBackup } from '../core/markdownCodec';
+import { base64ToBytes } from '../sync/base64';
 import { processImageFile } from '../core/imageProcessor';
 import {
   deleteDocumentHard,
@@ -94,6 +95,9 @@ let lastTextUndo: { docId: string; nodeId: string; timestamp: number } | null = 
 
 // Pending debounced IDB saves keyed by docId so rapid typing doesn't hammer IndexedDB
 const pendingSaves = new Map<string, { timer: number; doc: MindMapDocument }>();
+
+// Concurrent in-flight asset download deduplication keyed by asset hash
+const inFlightAssetLoads = new Map<string, Promise<Blob | null>>();
 
 async function flushPendingSaves(): Promise<void> {
   if (pendingSaves.size === 0) return;
@@ -444,8 +448,19 @@ export const useAppStore = create<AppState>((set, get) => {
         });
 
         window.addEventListener('online', () => {
+          set((s) => ({ assetVersion: s.assetVersion + 1 }));
           if (get().syncConfig.provider !== 'none') {
             void get().triggerSyncNow(true);
+          }
+        });
+        window.addEventListener('beforeunload', (e) => {
+          void flushPendingSaves();
+          const hasPendingSync =
+            get().syncConfig.provider !== 'none' &&
+            (get().syncStatus === 'syncing' || syncDebounceTimer !== null || pendingSaves.size > 0);
+          if (hasPendingSync) {
+            e.preventDefault();
+            e.returnValue = '';
           }
         });
         window.addEventListener('offline', () => {
@@ -664,6 +679,28 @@ export const useAppStore = create<AppState>((set, get) => {
       const mergedDocs = Array.from(mergedDocsMap.values());
       const firstActive = mergedDocs.find((d) => d.deletedAt === null) ?? null;
 
+      let restoredAssetsCount = 0;
+      if (Array.isArray(backup.assets) && backup.assets.length > 0) {
+        for (const a of backup.assets) {
+          try {
+            const bytes = base64ToBytes(a.dataBase64);
+            const copy = new Uint8Array(bytes.byteLength);
+            copy.set(bytes);
+            const blob = new Blob([copy], { type: a.mimeType || 'image/webp' });
+            await putAsset({
+              hash: a.hash,
+              mimeType: a.mimeType || 'image/webp',
+              blob,
+              width: a.width,
+              height: a.height,
+            });
+            restoredAssetsCount += 1;
+          } catch {
+            // Skip malformed embedded asset
+          }
+        }
+      }
+
       set((s) => ({
         folders: mergedFolders,
         documents: mergedDocs,
@@ -672,10 +709,13 @@ export const useAppStore = create<AppState>((set, get) => {
             ? s.activeDocId
             : firstActive?.id ?? null,
         selectedNodeId: firstActive?.root.id ?? s.selectedNodeId,
+        assetVersion: restoredAssetsCount > 0 ? s.assetVersion + 1 : s.assetVersion,
         exportModalOpen: false,
       }));
       get().pushToast(
-        `已导入全库备份：${importedDocsCount} 篇导图、${importedFoldersCount} 个文件夹`,
+        restoredAssetsCount > 0
+          ? `已导入全库备份：${importedDocsCount} 篇导图、${importedFoldersCount} 个文件夹、${restoredAssetsCount} 张图片`
+          : `已导入全库备份：${importedDocsCount} 篇导图、${importedFoldersCount} 个文件夹`,
         'success'
       );
       if (get().syncConfig.provider !== 'none') {
@@ -1219,28 +1259,38 @@ export const useAppStore = create<AppState>((set, get) => {
       const existing = await getAsset(ref.hash);
       if (existing) return existing.blob;
 
+      const inFlight = inFlightAssetLoads.get(ref.hash);
+      if (inFlight) return inFlight;
+
       const adapter = createSyncAdapter(get().syncConfig);
       if (!adapter) return null;
 
-      try {
-        const bytes = await adapter.readAsset(ref.hash, ref.mimeType);
-        if (!bytes) return null;
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        const blob = new Blob([copy], { type: ref.mimeType || 'image/webp' });
-        await putAsset({
-          hash: ref.hash,
-          mimeType: ref.mimeType || 'image/webp',
-          blob,
-          width: ref.width,
-          height: ref.height,
-          syncedRemotes: [adapter.remoteKey],
-        });
-        set((s) => ({ assetVersion: s.assetVersion + 1 }));
-        return blob;
-      } catch {
-        return null;
-      }
+      const task = (async (): Promise<Blob | null> => {
+        try {
+          const bytes = await adapter.readAsset(ref.hash, ref.mimeType);
+          if (!bytes) return null;
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          const blob = new Blob([copy], { type: ref.mimeType || 'image/webp' });
+          await putAsset({
+            hash: ref.hash,
+            mimeType: ref.mimeType || 'image/webp',
+            blob,
+            width: ref.width,
+            height: ref.height,
+            syncedRemotes: [adapter.remoteKey],
+          });
+          set((s) => ({ assetVersion: s.assetVersion + 1 }));
+          return blob;
+        } catch {
+          return null;
+        } finally {
+          inFlightAssetLoads.delete(ref.hash);
+        }
+      })();
+
+      inFlightAssetLoads.set(ref.hash, task);
+      return task;
     },
   };
 });
